@@ -1,0 +1,1523 @@
+openapi: 3.1.0
+info:
+  title: Vardhman School Uniforms API
+  version: 1.0.0
+  description: |
+    Unified REST API powering the Vardhman School Uniforms Customer Website (Next.js)
+    and Admin Mobile App (Expo React Native).
+
+    Global conventions:
+    - All routes are mounted under `/api/v1`.
+    - Responses return **bare JSON objects and arrays** (no `{ data }` or `{ items }` wrapper).
+    - Paginated list endpoints accept `?page=1&limit=20` and return the total record count in the `X-Total-Count` response header.
+    - Every response echoes `X-Request-Id`.
+    - Money is stored as integer paise in PostgreSQL and sent as **rupees** in API JSON.
+    - Sizes are always **strings** (ordered by `sizeSortOrder`).
+    - Admin order responses serialize DB status `placed` as `"new"`.
+    - Non-2xx responses use `{ code, message, details }`.
+    - Web clients authenticate with `httpOnly` cookies (`vsu_access` / `vsu_refresh`) and must send `X-CSRF-Token` on cookie-authenticated mutations. Mobile clients use `Authorization: Bearer <accessToken>`.
+
+servers:
+  - url: http://localhost:4000/api/v1
+    description: Local development server
+  - url: https://api.example.com/api/v1
+    description: Staging / Production server (replace with deployed domain)
+
+tags:
+  - name: Health
+  - name: Auth
+  - name: Uploads
+  - name: Schools
+  - name: Catalog
+  - name: Inventory
+  - name: User
+  - name: Content
+  - name: Orders
+  - name: Payments
+  - name: AfterSale
+  - name: Notifications
+  - name: Dashboard
+  - name: Staff
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token returned by `/auth/login` or `/auth/otp/verify` (mobile/API clients)
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: vsu_access
+      description: Web `httpOnly` session cookie (send `X-CSRF-Token` on mutations)
+    razorpayWebhookSignature:
+      type: apiKey
+      in: header
+      name: X-Razorpay-Signature
+      description: HMAC-SHA256 hex digest of raw request body signed with `RAZORPAY_WEBHOOK_SECRET`
+
+  parameters:
+    IdParam:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    PageQuery:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    LimitQuery:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._:-]{8,128}$'
+      description: Unique key per checkout attempt so retries never create duplicate orders
+
+  headers:
+    X-Total-Count:
+      description: Total number of matching records across all pages
+      schema:
+        type: integer
+    X-Request-Id:
+      description: Correlation ID for structured logs and Sentry
+      schema:
+        type: string
+
+  responses:
+    ErrorResponse:
+      description: Standardized error envelope
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    ValidationError:
+      description: Validation failed (`400 VALIDATION_ERROR`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    Unauthenticated:
+      description: Missing, invalid, or expired session (`401 UNAUTHENTICATED`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    Forbidden:
+      description: Insufficient role or invalid CSRF token (`403 FORBIDDEN`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    NotFound:
+      description: Resource missing or owned by another user (`404 NOT_FOUND`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    Conflict:
+      description: Conflict (`409 OUT_OF_STOCK` or `INVALID_STATUS_TRANSITION`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    RateLimited:
+      description: Too many requests (`429 RATE_LIMITED`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+
+  schemas:
+    ErrorBody:
+      type: object
+      required: [code, message, details]
+      properties:
+        code:
+          type: string
+          enum:
+            - VALIDATION_ERROR
+            - PAYMENT_VERIFICATION_FAILED
+            - UNAUTHENTICATED
+            - FORBIDDEN
+            - NOT_FOUND
+            - OUT_OF_STOCK
+            - INVALID_STATUS_TRANSITION
+            - COUPON_INVALID
+            - RATE_LIMITED
+            - INTERNAL_ERROR
+        message:
+          type: string
+        details:
+          type: array
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+    UserRole:
+      type: string
+      enum: [customer, staff, admin]
+
+    SchoolBoard:
+      type: string
+      enum: [CBSE, ICSE, STATE, CAMBRIDGE, IB]
+
+    OrderStatusCustomer:
+      type: string
+      enum: [placed, packed, shipped, out-for-delivery, delivered, cancelled]
+
+    OrderStatusAdmin:
+      type: string
+      enum: [new, packed, shipped, out-for-delivery, delivered, cancelled]
+
+    PaymentMethod:
+      type: string
+      enum: [upi, card, cod]
+
+    PaymentStatus:
+      type: string
+      enum: [pending, paid, failed, refunded, partially_refunded]
+
+    ExchangeStatus:
+      type: string
+      enum: [requested, approved, rejected, completed]
+
+    AuthUser:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        initials: { type: string }
+        role: { $ref: '#/components/schemas/UserRole' }
+        email: { type: [string, 'null'] }
+        phone: { type: [string, 'null'] }
+
+    OrderItemInput:
+      type: object
+      required: [variantId, qty]
+      properties:
+        variantId: { type: string, format: uuid }
+        qty: { type: integer, minimum: 1, maximum: 50 }
+
+    OrderDto:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        number: { type: string, example: VU-1001 }
+        status: { type: string }
+        subtotal: { type: number }
+        discount: { type: number }
+        deliveryFee: { type: number }
+        total: { type: number }
+        paymentMethod: { $ref: '#/components/schemas/PaymentMethod' }
+        paymentStatus: { $ref: '#/components/schemas/PaymentStatus' }
+        addressSnapshot: { type: object }
+        couponCode: { type: [string, 'null'] }
+        courier: { type: [string, 'null'] }
+        trackingNumber: { type: [string, 'null'] }
+        eta: { type: [string, 'null'] }
+        cancelReason: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              variantId: { type: string, format: uuid }
+              nameSnapshot: { type: string }
+              imageSnapshot: { type: [string, 'null'] }
+              size: { type: string }
+              schoolSnapshot: { type: string }
+              price: { type: number }
+              qty: { type: integer }
+        events:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              status: { type: string }
+              note: { type: [string, 'null'] }
+              createdAt: { type: string, format: date-time }
+        payment:
+          type: [object, 'null']
+          properties:
+            provider: { type: string, enum: [razorpay] }
+            gatewayOrderId: { type: string }
+            amount: { type: number }
+            currency: { type: string, example: INR }
+            keyId: { type: string }
+
+paths:
+  # --- Module 1: Health ---
+  /health:
+    get:
+      tags: [Health]
+      summary: Server & PostgreSQL health check
+      responses:
+        '200':
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  db: { type: string, example: up }
+                  uptimeSec: { type: integer }
+                  timestamp: { type: string, format: date-time }
+        '503':
+          description: Database unreachable
+
+  # --- Module 2: Auth ---
+  /auth/otp/request:
+    post:
+      tags: [Auth]
+      summary: Request customer phone OTP (rate-limited, 60s cooldown)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone]
+              properties:
+                phone: { type: string, example: '+919876543210' }
+      responses:
+        '200': { description: OTP dispatched }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/otp/verify:
+    post:
+      tags: [Auth]
+      summary: Verify OTP and sign in/create customer account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, code]
+              properties:
+                phone: { type: string }
+                code: { type: string, pattern: '^\d{6}$' }
+                name: { type: string }
+      responses:
+        '200': { description: Authenticated (returns `token`, `refreshToken` for mobile, `user`; sets cookies for web) }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Staff / admin email + password login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+                  refreshToken: { type: string }
+                  user: { $ref: '#/components/schemas/AuthUser' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate access & refresh token session
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken: { type: string }
+      responses:
+        '200': { description: Rotated tokens & user }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke current session & clear auth cookies
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken: { type: string }
+      responses:
+        '204': { description: Logged out }
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Get current authenticated user
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200':
+          description: Current user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthUser' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+
+  /auth/password/forgot:
+    post:
+      tags: [Auth]
+      summary: Send staff password reset email (always generic 200)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200': { description: Generic acknowledgement }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/password/reset:
+    post:
+      tags: [Auth]
+      summary: Reset password with token and revoke all sessions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: { type: string }
+                password: { type: string, minLength: 10 }
+      responses:
+        '200': { description: Password updated }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+
+  # --- Module 3: Uploads ---
+  /admin/uploads/presign:
+    post:
+      tags: [Uploads]
+      summary: Create short-lived presigned PUT URL (staff/admin; JPEG/PNG/WebP only)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [folder, contentType, sizeBytes]
+              properties:
+                folder: { type: string, enum: [products, schools, banners] }
+                contentType: { type: string, enum: [image/jpeg, image/png, image/webp] }
+                sizeBytes: { type: integer, minimum: 1, description: 'Max 2MB schools, 5MB products/banners' }
+      responses:
+        '200':
+          description: Presigned upload metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  uploadUrl: { type: string, format: uri }
+                  fileUrl: { type: string, format: uri }
+                  objectKey: { type: string }
+                  expiresInSec: { type: integer, example: 300 }
+                  headers: { type: object }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /uploads/files/{folder}/{filename}:
+    get:
+      tags: [Uploads]
+      summary: Stream uploaded image from private S3/B2 bucket (hardened UUID allowlist)
+      parameters:
+        - name: folder
+          in: path
+          required: true
+          schema: { type: string, enum: [products, schools, banners] }
+        - name: filename
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp)$'
+      responses:
+        '200':
+          description: Raw image bytes (`nosniff`, `cross-origin`, `immutable` cache)
+          content:
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/png: { schema: { type: string, format: binary } }
+            image/webp: { schema: { type: string, format: binary } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # --- Module 4: Schools ---
+  /schools:
+    get:
+      tags: [Schools]
+      summary: List visible schools (bare array + X-Total-Count)
+      parameters:
+        - name: type
+          in: query
+          schema: { type: string }
+        - name: query
+          in: query
+          schema: { type: string }
+        - name: board
+          in: query
+          schema: { $ref: '#/components/schemas/SchoolBoard' }
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of visible schools
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+
+  /schools/{slug}:
+    get:
+      tags: [Schools]
+      summary: Get visible school detail by slug including uniforms
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: School detail with uniforms }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/schools:
+    get:
+      tags: [Schools]
+      summary: List all non-deleted schools (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of schools
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Schools]
+      summary: Create school (auto-generates slug & shortName if omitted)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201': { description: Created school }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/schools/{id}:
+    get:
+      tags: [Schools]
+      summary: Get single school (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '200': { description: School detail }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Schools]
+      summary: Partial update school (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Updated school }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Schools]
+      summary: Soft-delete school (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '204': { description: Soft-deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # --- Module 5: Catalog ---
+  /categories:
+    get:
+      tags: [Catalog]
+      summary: List public categories with minimum variant price
+      responses:
+        '200': { description: Array of categories }
+
+  /products:
+    get:
+      tags: [Catalog]
+      summary: List published products (bare array + X-Total-Count)
+      parameters:
+        - name: category
+          in: query
+          schema: { type: string }
+        - name: query
+          in: query
+          schema: { type: string }
+        - name: school
+          in: query
+          schema: { type: string }
+        - name: class
+          in: query
+          schema: { type: string }
+        - name: stage
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of published products
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+
+  /products/recommended:
+    get:
+      tags: [Catalog]
+      summary: Storefront homepage picks
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 8 }
+      responses:
+        '200': { description: Array of recommended products }
+
+  /products/{id}:
+    get:
+      tags: [Catalog]
+      summary: Single published product with variants
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '200': { description: Website product object }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/categories:
+    get:
+      tags: [Catalog]
+      summary: List categories (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200': { description: Array of categories }
+    post:
+      tags: [Catalog]
+      summary: Create category (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201': { description: Created category }
+
+  /admin/categories/{id}:
+    patch:
+      tags: [Catalog]
+      summary: Update category (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Updated category }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/products:
+    get:
+      tags: [Catalog]
+      summary: List all non-deleted products including drafts (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: query
+          in: query
+          schema: { type: string }
+        - name: schoolId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: category
+          in: query
+          schema: { type: string }
+        - name: draft
+          in: query
+          schema: { type: boolean }
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of admin products
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+    post:
+      tags: [Catalog]
+      summary: Create product & variants (server-generated SKUs)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201': { description: Created product }
+        '400': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/products/{id}:
+    get:
+      tags: [Catalog]
+      summary: Get single product with variants & photos (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '200': { description: Admin product object }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Catalog]
+      summary: Partial update product (writes audit_logs on variant price updates)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Updated product }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Catalog]
+      summary: Soft-delete product (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '204': { description: Soft-deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # --- Module 6: Inventory ---
+  /admin/variants/{id}/stock-adjustments:
+    post:
+      tags: [Inventory]
+      summary: Atomically adjust variant stock & append stock_movements + audit_logs
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [delta, reason]
+              properties:
+                delta: { type: integer, description: 'Non-zero integer; negative cannot exceed unreserved stock' }
+                reason: { type: string, minLength: 2, maxLength: 300 }
+      responses:
+        '201': { description: Created stock movement & updated variant counts }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /admin/inventory/low-stock:
+    get:
+      tags: [Inventory]
+      summary: List variants at or below lowStockThreshold (default 5)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of low-stock variant rows
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+
+  # --- Module 7: User Account, Cart & Wishlist ---
+  /user/profile:
+    get:
+      tags: [User]
+      summary: Get authenticated customer profile & linked schools
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200': { description: Profile }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+    put:
+      tags: [User]
+      summary: Update profile & linked schools
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Updated profile }
+
+  /user/addresses:
+    get:
+      tags: [User]
+      summary: List own saved addresses
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200': { description: Array of addresses }
+    post:
+      tags: [User]
+      summary: Add saved address
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201': { description: Created address }
+
+  /user/addresses/{id}:
+    put:
+      tags: [User]
+      summary: Replace own address
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Updated address }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [User]
+      summary: Delete own address
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /user/cart:
+    get:
+      tags: [User]
+      summary: Read cart with live recalculated prices & stock
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200': { description: Cart }
+    put:
+      tags: [User]
+      summary: Replace or merge cart (`merge: true` for guest-cart merge on login)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                merge: { type: boolean, default: false }
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/OrderItemInput' }
+      responses:
+        '200': { description: Recalculated cart }
+
+  /user/wishlist:
+    get:
+      tags: [User]
+      summary: Read own wishlist
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200': { description: Wishlist array }
+    put:
+      tags: [User]
+      summary: Replace own wishlist
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [productIds]
+              properties:
+                productIds:
+                  type: array
+                  items: { type: string, format: uuid }
+      responses:
+        '200': { description: Updated wishlist }
+
+  # --- Module 8: Offers, Banners, Bundles & Settings ---
+  /banners:
+    get:
+      tags: [Content]
+      summary: List active homepage banners
+      responses:
+        '200': { description: Array of banners }
+
+  /bundles:
+    get:
+      tags: [Content]
+      summary: List active uniform bundles
+      responses:
+        '200': { description: Array of bundles }
+
+  /settings:
+    get:
+      tags: [Content]
+      summary: Public delivery & exchange settings (hides dailyRevenueTarget)
+      responses:
+        '200':
+          description: Public settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deliveryFee: { type: number }
+                  freeDeliveryAbove: { type: [number, 'null'] }
+                  exchangeDays: { type: integer }
+
+  /admin/coupons:
+    get:
+      tags: [Content]
+      summary: List coupons (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of coupons
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+    post:
+      tags: [Content]
+      summary: Create coupon (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201': { description: Created coupon }
+
+  /admin/coupons/{id}:
+    patch:
+      tags: [Content]
+      summary: Update coupon (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Updated coupon }
+
+  /admin/bundles:
+    get:
+      tags: [Content]
+      summary: List uniform bundles (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of bundles
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+    post:
+      tags: [Content]
+      summary: Create uniform bundle (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201': { description: Created bundle }
+
+  /admin/bundles/{id}:
+    patch:
+      tags: [Content]
+      summary: Update bundle (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Updated bundle }
+
+  /admin/banners:
+    get:
+      tags: [Content]
+      summary: List all banners (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200': { description: Array of banners }
+    post:
+      tags: [Content]
+      summary: Create banner (staff/admin; HTTPS imageUrl enforced)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201': { description: Created banner }
+
+  /admin/banners/{id}:
+    patch:
+      tags: [Content]
+      summary: Update banner (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Updated banner }
+
+  /admin/settings:
+    get:
+      tags: [Content]
+      summary: Get shop settings including dailyRevenueTarget (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200': { description: Admin settings }
+    patch:
+      tags: [Content]
+      summary: Update shop settings (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Updated settings }
+
+  # --- Module 9: Checkout & Orders ---
+  /checkout/quote:
+    post:
+      tags: [Orders]
+      summary: Server-side quote (subtotal, discount, deliveryFee, total, stock check)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  items: { $ref: '#/components/schemas/OrderItemInput' }
+                couponCode: { type: string }
+      responses:
+        '200': { description: Quote }
+        '422': { description: Invalid coupon (`COUPON_INVALID`) }
+
+  /orders:
+    post:
+      tags: [Orders]
+      summary: Create order (server-priced, stock reserved, idempotent)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKeyHeader' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items, addressId, paymentMethod]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  items: { $ref: '#/components/schemas/OrderItemInput' }
+                addressId: { type: string, format: uuid }
+                couponCode: { type: string }
+                paymentMethod: { $ref: '#/components/schemas/PaymentMethod' }
+      responses:
+        '201':
+          description: Order created (includes `payment` object for `upi`/`card`, `null` for `cod`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderDto' }
+        '200':
+          description: Idempotent replay of existing order
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderDto' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { description: Invalid coupon (`COUPON_INVALID`) }
+    get:
+      tags: [Orders]
+      summary: List authenticated customer's orders
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/OrderStatusCustomer' }
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of orders
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+
+  /orders/{id}:
+    get:
+      tags: [Orders]
+      summary: Get own order detail with snapshots & events
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '200':
+          description: Order detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderDto' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /orders/{id}/reorder:
+    post:
+      tags: [Orders]
+      summary: Merge previous order's items into cart
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '200': { description: Recalculated cart }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/orders/recent:
+    get:
+      tags: [Orders]
+      summary: Recent orders for admin dashboard (`placed` serialized as `"new"`)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
+      responses:
+        '200': { description: Array of recent order rows }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/orders:
+    get:
+      tags: [Orders]
+      summary: List all orders with filters (staff/admin; accepts `status=new`)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/OrderStatusAdmin' }
+        - name: query
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of orders
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+
+  /admin/orders/{id}:
+    get:
+      tags: [Orders]
+      summary: Full order details (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '200':
+          description: Order detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderDto' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/orders/{id}/status:
+    patch:
+      tags: [Orders]
+      summary: Forward-only order status update (writes stock_movements, audit_logs & notifications)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { $ref: '#/components/schemas/OrderStatusCustomer' }
+                courier: { type: string }
+                trackingNumber: { type: string }
+                eta: { type: string }
+                note: { type: string }
+                cancelReason: { type: string }
+      responses:
+        '200': { description: Updated order }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  # --- Module 10: Payments ---
+  /payments/verify:
+    post:
+      tags: [Payments]
+      summary: Verify Razorpay checkout signature and confirm payment
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId, razorpayOrderId, razorpayPaymentId, razorpaySignature]
+              properties:
+                orderId: { type: string, format: uuid }
+                razorpayOrderId: { type: string }
+                razorpayPaymentId: { type: string }
+                razorpaySignature: { type: string }
+      responses:
+        '200': { description: Verified payment & order summary }
+        '400': { description: '`PAYMENT_VERIFICATION_FAILED` or `VALIDATION_ERROR`' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /payments/webhook:
+    post:
+      tags: [Payments]
+      summary: Idempotent Razorpay webhook (raw body HMAC-SHA256; no JWT/CSRF)
+      security: [{ razorpayWebhookSignature: [] }]
+      parameters:
+        - name: X-Razorpay-Event-Id
+          in: header
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200':
+          description: Processed or duplicate no-op
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  received: { type: boolean }
+                  duplicate: { type: boolean }
+                  action: { type: string }
+        '400': { description: Invalid signature (`PAYMENT_VERIFICATION_FAILED`) or malformed JSON }
+
+  # --- Module 11: Cancel, Exchange, Refund & PDF Invoice ---
+  /orders/{id}/cancel:
+    post:
+      tags: [AfterSale]
+      summary: Customer pre-ship cancel (releases reserved stock; flags paid online orders for admin refund review)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 3, maxLength: 300 }
+      responses:
+        '200': { description: Cancelled order summary }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /orders/{id}/exchange:
+    post:
+      tags: [AfterSale]
+      summary: Request same-product exchange within `settings.exchangeDays` of delivery
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderItemId, requestedVariantId, qty, reason]
+              properties:
+                orderItemId: { type: string, format: uuid }
+                requestedVariantId: { type: string, format: uuid }
+                qty: { type: integer, minimum: 1, maximum: 50 }
+                reason: { type: string, minLength: 3, maxLength: 300 }
+      responses:
+        '201': { description: Exchange request created }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /orders/{id}/invoice:
+    get:
+      tags: [AfterSale]
+      summary: Download PDF invoice generated via pdfkit from immutable order snapshots
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '200':
+          description: PDF document stream
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/exchanges:
+    get:
+      tags: [AfterSale]
+      summary: List exchange requests (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/ExchangeStatus' }
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of exchange requests
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+
+  /admin/exchanges/{id}:
+    patch:
+      tags: [AfterSale]
+      summary: Approve, reject, or complete exchange request (staff/admin)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [approved, rejected, completed] }
+                adminNote: { type: string }
+                restockReturned: { type: boolean, default: true }
+      responses:
+        '200': { description: Updated exchange request }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /admin/orders/{id}/refund:
+    post:
+      tags: [AfterSale]
+      summary: Issue gateway refund (**admin only**; atomically capped at remaining paid balance)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                amount: { type: number, exclusiveMinimum: 0, description: 'Optional rupees; defaults to full remaining balance' }
+                reason: { type: string, minLength: 3, maxLength: 300 }
+      responses:
+        '200': { description: Refund processed }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # --- Module 12: Notifications ---
+  /admin/notifications:
+    get:
+      tags: [Notifications]
+      summary: List staff alerts with per-user read state & IST grouping
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of notification items
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+
+  /admin/notifications/mark-all-read:
+    post:
+      tags: [Notifications]
+      summary: Mark all visible notifications read for current user
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200':
+          description: Count marked read
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  marked: { type: integer }
+
+  /admin/notifications/{id}/read:
+    post:
+      tags: [Notifications]
+      summary: Mark one notification read for current user
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '200': { description: Marked read }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # --- Module 13: Dashboard ---
+  /admin/dashboard/summary:
+    get:
+      tags: [Dashboard]
+      summary: Daily KPIs calculated in Asia/Kolkata (paid + COD only, excluding cancelled)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200':
+          description: Dashboard summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ordersToday: { type: integer }
+                  ordersDiff: { type: string }
+                  revenue: { type: number }
+                  revenueDiff: { type: string }
+                  activeSkus: { type: integer }
+                  schoolsCount: { type: integer }
+                  lowStockCount: { type: integer }
+                  targetPercent: { type: integer }
+                  actionItemsCount: { type: integer }
+
+  # --- Module 14: Staff Management ---
+  /admin/staff:
+    get:
+      tags: [Staff]
+      summary: List staff & admin accounts (**admin only**; never returns passwordHash)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Array of staff accounts
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Staff]
+      summary: Invite/create staff or admin account (**admin only**; audited)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email]
+              properties:
+                name: { type: string, minLength: 2, maxLength: 100 }
+                email: { type: string, format: email }
+                role: { type: string, enum: [staff, admin], default: staff }
+                password: { type: string, minLength: 10, description: 'Optional; if omitted, sends password-setup email link' }
+      responses:
+        '201': { description: Created staff account }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/staff/{id}:
+    patch:
+      tags: [Staff]
+      summary: Update staff name/role or disable (**admin only**; revokes all sessions on disable or role change)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                role: { type: string, enum: [staff, admin] }
+                active: { type: boolean }
+      responses:
+        '200': { description: Updated staff account }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
