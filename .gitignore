@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Local environment files & secrets (never commit!)
+.env
+.env.*
+!.env.example
+
+# Logs & test coverage
+logs/
+*.log
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+coverage/
+
+# Local database dumps
+*.dump
+*.sql.gz
+
+# OS files
+.DS_Store
+Thumbs.db

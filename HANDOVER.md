@@ -15,7 +15,7 @@ Everything the receiving team needs to run, test, deploy, inspect, and maintain 
 
 ### A. Clone the Repo
 ```bash
-git clone
+git clone <your-repo-url>
 cd VARDHMAN-ADMIN
 ```
 
@@ -278,6 +278,53 @@ VARDHMAN-ADMIN/
 There are **two `.env` files on purpose**:
 - **Root `.env` (Expo Mobile App):** Only public settings (`EXPO_PUBLIC_API_BASE_URL`, `EXPO_PUBLIC_USE_MOCK_DATA`). Anything starting with `EXPO_PUBLIC_` gets **baked into the APK**, so **never** put secrets there.
 - **`backend/.env` (Node.js Server):** Private server secrets (`DATABASE_URL`, `JWT_*`, `RAZORPAY_*`, `STORAGE_*`, `EMAIL_API_KEY`, `SMS_API_KEY`). These **never** leave the server.
+
+### What Must Be Done in the Root Repo (Expo Mobile Monorepo Setup)
+Because `backend/` includes its own **`backend/.gitignore`**, it is completely safe as a **standalone repository**. Whenever `backend/` lives inside the root `VARDHMAN-ADMIN` Expo mobile repository, the root repo **must** maintain these files:
+
+1. **`.easignore` (CRITICAL before any `eas build`):**  
+   EAS Build uses `.easignore` *instead of* `.gitignore` when uploading source to Expo cloud servers. Copy all root `.gitignore` entries into `.easignore` and make sure these lines are included so server code and secrets are **never bundled into Android/iOS builds**:
+   ```gitignore
+   # Backend & specs (never upload to mobile build)
+   backend/
+   product_scope/
+
+   # Local env files & secrets (do NOT add !.env.example negation if unneeded)
+   .env
+   .env.*
+
+   # Dependencies, builds, logs & native keys
+   node_modules/
+   .expo/
+   dist/
+   web-build/
+   logs/
+   *.log
+   coverage/
+   *.jks
+   *.keystore
+   *.p8
+   *.p12
+   *.key
+   *.pem
+   google-services.json
+   GoogleService-Info.plist
+   /ios
+   /android
+   ```
+2. **Root `.gitignore`:** Must ignore `.env`, `.env.*` (keeping `!.env.example`), `node_modules/`, `dist/`, `logs/`, `*.log`, `coverage/`, `/ios`, `/android`, and native signing keys.
+3. **Root `jsconfig.json`:** Must exclude `backend` so VS Code / editors never confuse mobile `@/*` path imports with backend TypeScript:
+   ```json
+   {
+     "compilerOptions": {
+       "baseUrl": ".",
+       "paths": { "@/*": ["./src/*"] }
+     },
+     "exclude": ["node_modules", "backend", "dist"]
+   }
+   ```
+4. **Separate `package.json` files:** Never run `npm install <backend-pkg>` in the repo root, and never run `npx expo install` inside `backend/`.
+5. **Standalone backend repo note:** When `backend/` is pushed to its own separate GitHub repository, `backend/.gitignore` sits at the root of that repo and automatically blocks `.env`, `.env.*` (allowing `.env.example`), `node_modules/`, `dist/`, `logs/`, `*.log`, `coverage/`, and `*.dump`.
 
 ---
 

@@ -83,6 +83,34 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 
 ---
 
+## Root Repo Setup (When Placed Inside the Expo Admin Repo)
+
+This folder has its own `.gitignore` so it works safely as a **standalone backend repository**. If you also keep it inside the root `VARDHMAN-ADMIN` Expo mobile repo, make sure the **root repo** has these 4 files configured:
+
+1. **Root `.easignore`** *(critical before any Expo EAS APK/AAB build — EAS replaces `.gitignore` with `.easignore` during cloud uploads!)*  
+   Include all standard Expo ignores **plus**:
+   ```gitignore
+   backend/
+   product_scope/
+   .env
+   .env.*
+   ```
+   This guarantees server code, Prisma schemas, and local `.env` files are **never uploaded into mobile builds**.
+2. **Root `.gitignore`**  
+   Keep `.env`, `.env.*`, `!.env.example`, `node_modules/`, `dist/`, `logs/`, `*.log`, and `coverage/` ignored across both mobile and backend.
+3. **Root `jsconfig.json`**  
+   Exclude `backend/` so editor IntelliSense never mixes mobile `@/*` path aliases with backend TypeScript:
+   ```json
+   {
+     "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["./src/*"] } },
+     "exclude": ["node_modules", "backend", "dist"]
+   }
+   ```
+4. **Root `.env` / `.env.example`**  
+   Keep **only public `EXPO_PUBLIC_*` variables** at the repo root (`EXPO_PUBLIC_API_BASE_URL`, `EXPO_PUBLIC_USE_MOCK_DATA`). Anything prefixed with `EXPO_PUBLIC_` is bundled into the mobile app — **never** put backend secrets at the root.
+
+---
+
 ## Production Deployment Checklist
 
 1. **Runtime & proxy:**
