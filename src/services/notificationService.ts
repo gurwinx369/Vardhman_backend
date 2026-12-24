@@ -1,0 +1,303 @@
+import type { Logger } from 'pino';
+import { Sentry } from '../instrument';
+import type {
+  NotificationStore,
+  NotificationWithRead,
+} from '../repositories/NotificationRepository';
+import {
+  maskRecipient,
+  type NotificationMessageSender,
+} from './notificationSender';
+import type { NotificationListQuery } from '../validators/notification.schema';
+import { AppError } from '../utils/AppError';
+import { buildPagination } from '../utils/pagination';
+import { paiseToRupees } from '../utils/money';
+
+export interface NotificationDto {
+  id: string;
+  category: string;
+  type: string;
+  read: boolean;
+  group: 'TODAY' | 'YESTERDAY' | 'EARLIER';
+  icon: string;
+  iconType: string;
+  title: string;
+  time: string;
+  body: string;
+  tags: string[];
+}
+
+export interface EventNotifier {
+  notifyNewOrder(orderId: string): Promise<void>;
+  notifyOrderStatusChanged(orderId: string, status: string, variantIds?: string[]): Promise<void>;
+  notifyLowStockIfNeeded(variantId: string, now?: Date): Promise<void>;
+  notifyExchangeRequest(exchangeId: string): Promise<void>;
+}
+
+const IST_DAY_FORMAT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+export function getIstDayKey(date: Date): string {
+  return IST_DAY_FORMAT.format(date);
+}
+
+export function classifyIstGroup(createdAt: Date, now: Date = new Date()): 'TODAY' | 'YESTERDAY' | 'EARLIER' {
+  const todayKey = getIstDayKey(now);
+  const targetKey = getIstDayKey(createdAt);
+  if (targetKey === todayKey) return 'TODAY';
+
+  const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  if (targetKey === getIstDayKey(yesterday)) return 'YESTERDAY';
+  return 'EARLIER';
+}
+
+export function computeRetryDelayMs(attempts: number): number {
+  const exp = Math.max(0, attempts - 1);
+  return 30_000 * Math.pow(4, exp); // 30s, 2m, 8m, 32m, ...
+}
+
+function toNotificationDto(row: NotificationWithRead, now: Date): NotificationDto {
+  return {
+    id: row.id,
+    category: row.category,
+    type: row.type,
+    read: row.reads.length > 0,
+    group: classifyIstGroup(row.createdAt, now),
+    icon: row.icon,
+    iconType: row.iconType,
+    title: row.title,
+    time: row.createdAt.toISOString(),
+    body: row.body,
+    tags: row.tags,
+  };
+}
+
+function hourBucket(date: Date): string {
+  return date.toISOString().slice(0, 13); // YYYY-MM-DDTHH
+}
+
+export class NotificationService implements EventNotifier {
+  private workerInProgress = false;
+
+  constructor(
+    private readonly store: NotificationStore,
+    private readonly sender: NotificationMessageSender,
+    private readonly logger: Logger
+  ) {}
+
+  async listAdminNotifications(
+    userId: string,
+    query: NotificationListQuery,
+    now: Date = new Date()
+  ): Promise<{ items: NotificationDto[]; total: number }> {
+    const pg = buildPagination(query.page, query.limit);
+    const { items, total } = await this.store.listVisibleForStaff(userId, pg.skip, pg.limit);
+    return {
+      items: items.map((n) => toNotificationDto(n, now)),
+      total,
+    };
+  }
+
+  async markRead(userId: string, notificationId: string): Promise<{ id: string; read: true }> {
+    const exists = await this.store.findVisibleNotificationForStaff(userId, notificationId);
+    if (!exists) {
+      throw new AppError(404, 'NOT_FOUND', 'Notification not found');
+    }
+    await this.store.markOneRead(notificationId, userId);
+    return { id: notificationId, read: true };
+  }
+
+  async markAllRead(userId: string): Promise<{ marked: number }> {
+    const marked = await this.store.markAllRead(userId);
+    return { marked };
+  }
+
+  async notifyNewOrder(orderId: string): Promise<void> {
+    const ctx = await this.store.findOrderContext(orderId);
+    if (!ctx) return;
+
+    const amountRs = paiseToRupees(ctx.totalPaise).toFixed(0);
+    await this.store.createNotificationIfNew({
+      audience: 'staff',
+      category: 'orders',
+      type: 'NEW_ORDER',
+      title: `New order ${ctx.number}`,
+      body: `${ctx.customerName} placed order ${ctx.number} for Rs. ${amountRs} (${ctx.schoolShort}).`,
+      icon: 'shopping-bag',
+      iconType: 'info',
+      tags: ['New order', ctx.schoolShort],
+      meta: { orderId: ctx.id, orderNumber: ctx.number },
+      dedupeKey: `new_order:${ctx.id}`,
+    });
+
+    await this.enqueueCustomerMessage(ctx, 'order_placed', `order_placed:${ctx.id}`);
+  }
+
+  async notifyOrderStatusChanged(
+    orderId: string,
+    status: string,
+    variantIds: string[] = []
+  ): Promise<void> {
+    const ctx = await this.store.findOrderContext(orderId);
+    if (ctx && ['shipped', 'out-for-delivery', 'delivered', 'cancelled'].includes(status)) {
+      await this.enqueueCustomerMessage(
+        ctx,
+        `order_${status.replace(/-/g, '_')}`,
+        `order_status:${ctx.id}:${status}`
+      );
+    }
+
+    if (status === 'shipped' && variantIds.length > 0) {
+      const uniqueIds = [...new Set(variantIds)];
+      for (const vid of uniqueIds) {
+        await this.notifyLowStockIfNeeded(vid);
+      }
+    }
+  }
+
+  async notifyLowStockIfNeeded(variantId: string, now: Date = new Date()): Promise<void> {
+    const v = await this.store.findLowStockVariantContext(variantId);
+    if (!v) return;
+
+    const available = Math.max(0, v.stock - v.reserved);
+    if (available > v.lowStockThreshold) return;
+
+    await this.store.createNotificationIfNew({
+      audience: 'staff',
+      category: 'inventory',
+      type: 'LOW_STOCK',
+      title: 'Low stock alert',
+      body: `${v.productName} (size ${v.size}) has ${available} unit(s) left.`,
+      icon: 'alert-circle',
+      iconType: 'warning',
+      tags: ['Low stock', v.schoolShort],
+      meta: { variantId: v.variantId, available, threshold: v.lowStockThreshold },
+      dedupeKey: `low_stock:${v.variantId}:${hourBucket(now)}`,
+    });
+  }
+
+  async notifyExchangeRequest(exchangeId: string): Promise<void> {
+    const ctx = await this.store.findExchangeContext(exchangeId);
+    if (!ctx) return;
+
+    await this.store.createNotificationIfNew({
+      audience: 'staff',
+      category: 'exchanges',
+      type: 'EXCHANGE_REQUEST',
+      title: `Exchange requested (${ctx.orderNumber})`,
+      body: `${ctx.customerName} requested size ${ctx.fromSize} to ${ctx.toSize} for ${ctx.itemName} (qty ${ctx.qty}).`,
+      icon: 'repeat',
+      iconType: 'warning',
+      tags: ['Exchange', ctx.orderNumber],
+      meta: { exchangeId: ctx.id, orderNumber: ctx.orderNumber },
+      dedupeKey: `exchange_req:${ctx.id}`,
+    });
+  }
+
+  private async enqueueCustomerMessage(
+    ctx: {
+      id: string;
+      number: string;
+      totalPaise: number;
+      status: string;
+      customerPhone: string | null;
+      customerEmail: string | null;
+    },
+    template: string,
+    dedupeKey: string
+  ): Promise<void> {
+    const channel = ctx.customerPhone ? 'sms' : ctx.customerEmail ? 'email' : null;
+    const recipient = ctx.customerPhone ?? ctx.customerEmail;
+    if (!channel || !recipient) {
+      this.logger.warn({ orderId: ctx.id }, 'Customer has no phone/email; skipping outbound message');
+      return;
+    }
+
+    await this.store.enqueueMessageIfNew({
+      channel,
+      recipient,
+      template,
+      payload: {
+        orderId: ctx.id,
+        orderNumber: ctx.number,
+        status: ctx.status,
+        total: paiseToRupees(ctx.totalPaise),
+      },
+      dedupeKey,
+      maxAttempts: 5,
+    });
+  }
+
+  async processOutboxBatch(batchSize = 20, now: Date = new Date()): Promise<{ sent: number; failed: number; deadLettered: number }> {
+    if (this.workerInProgress) {
+      return { sent: 0, failed: 0, deadLettered: 0 };
+    }
+    this.workerInProgress = true;
+    let sent = 0;
+    let failed = 0;
+    let deadLettered = 0;
+
+    try {
+      const messages = await this.store.claimPendingMessages(batchSize);
+      for (const msg of messages) {
+        try {
+          await this.sender.send({
+            channel: msg.channel,
+            recipient: msg.recipient,
+            template: msg.template,
+            payload: (msg.payload && typeof msg.payload === 'object' ? msg.payload : {}) as Record<string, unknown>,
+          });
+          await this.store.markMessageSent(msg.id);
+          sent++;
+        } catch (err) {
+          const errorText = err instanceof Error ? err.message : 'Outbound send failed';
+          const exhausted = msg.attempts >= msg.maxAttempts;
+          const status = exhausted ? 'dead_letter' : 'failed';
+          const nextAttemptAt = new Date(now.getTime() + computeRetryDelayMs(msg.attempts));
+
+          await this.store.markMessageFailed({
+            id: msg.id,
+            status,
+            nextAttemptAt,
+            lastError: errorText,
+          });
+
+          if (exhausted) {
+            deadLettered++;
+            Sentry.captureException(err, {
+              extra: { messageId: msg.id, channel: msg.channel, template: msg.template },
+            });
+            this.logger.error(
+              {
+                messageId: msg.id,
+                channel: msg.channel,
+                recipient: maskRecipient(msg.channel, msg.recipient),
+                attempts: msg.attempts,
+              },
+              'Outbound notification exhausted retries (dead_letter)'
+            );
+          } else {
+            failed++;
+            this.logger.warn(
+              {
+                messageId: msg.id,
+                channel: msg.channel,
+                recipient: maskRecipient(msg.channel, msg.recipient),
+                attempts: msg.attempts,
+                nextAttemptAt: nextAttemptAt.toISOString(),
+              },
+              'Outbound notification failed; scheduled retry'
+            );
+          }
+        }
+      }
+      return { sent, failed, deadLettered };
+    } finally {
+      this.workerInProgress = false;
+    }
+  }
+}
