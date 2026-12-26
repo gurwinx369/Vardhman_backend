@@ -1,11 +1,11 @@
 # Vardhman School Uniforms — Complete Backend Handover & Engineering Handbook
 
-> **Last updated:** 24 December 2026  
-> **Handover Boundary:** **Backend engineering work ends here.** All 14 backend modules, 12 database migrations, 98 automated tests, OpenAPI contract, service adapters, and live dev/test integrations are complete and verified. From this point forward, the **frontend & deployment team** owns: (1) Next.js & Expo frontend integration, (2) switching dev accounts/keys to production vendor accounts, and (3) hosting/deploying the backend and frontends.  
+> **Last updated:** 27 December 2026  
+> **Handover Boundary:** **Backend engineering & Admin App live integration verified.** All 14 backend modules, 12 database migrations, **102 automated tests (33 files)**, OpenAPI contract, service adapters, Expo Admin App live wiring, and physical-phone E2E testing are complete and verified. From this point forward, the **frontend & deployment team** owns: (1) Next.js customer website integration, (2) switching dev accounts/keys to production vendor accounts, and (3) hosting/deploying the backend and frontends.  
 > **Audience:** Frontend developers, backend interns, QA engineers, and DevOps deploying this project.  
 > **Goal:** Explain **every piece, every rule, and every copy-pasteable command** from `git clone` to live production — without needing to ask or guess anything.  
-> **Current status:** **14 / 14 feature modules implemented**, **12 Prisma migrations applied on Neon PostgreSQL**, **32 / 32 Vitest test files (98 / 98 tests) passing**, and **all external dev/test integrations live-verified** (Neon DB, Backblaze B2 private bucket + proxy, Razorpay test mode, Resend email, TextBee SMS).  
-> **Companion files:** [README.md](./README.md) (quick setup & vendor swaps) · [openapi.yaml](./openapi.yaml) (OpenAPI 3.1.0 contract — 62 paths / 80 operations) · [.env.example](./.env.example)
+> **Current status:** **14 / 14 feature modules implemented**, **12 Prisma migrations applied on Neon PostgreSQL**, **33 / 33 Vitest test files (102 / 102 tests) passing**, **all external dev/test integrations live-verified** (Neon DB, Backblaze B2 private bucket + proxy, Razorpay test mode, Resend email, TextBee SMS), **Expo Admin App wired & verified on a physical Android phone** (`expo-doctor` 20/20, Android bundle 1,367 modules).  
+> **Companion files:** [README.md](./README.md) (quick setup & vendor swaps) · [openapi.yaml](./openapi.yaml) (OpenAPI 3.1.0 contract — 62 paths / 80 operations) · [verification/final.md](./verification/final.md) (full integration & physical-phone verification report) · [.env.example](./.env.example)
 
 ---
 
@@ -48,7 +48,7 @@ npm run dev                  # Starts watch server on http://localhost:4000
 ```bash
 cd backend
 npm run typecheck            # TypeScript check (must exit 0)
-npm test                     # Runs all 32 Vitest test files (98 tests; no DB/internet needed)
+npm test                     # Runs all 33 Vitest test files (102 tests; no DB/internet needed)
 npm run test:watch           # Watch mode while coding
 npm run build                # Runs prisma generate && tsc -> outputs dist/
 npm audit --omit=dev         # Check production runtime dependencies only (do NOT run --force!)
@@ -142,7 +142,7 @@ curl.exe -i -X POST "$API/api/v1/payments/webhook" -H "Content-Type: application
 ```
 
 ### J. What Remains for the Receiving Team (Backend Sign-Off Summary)
-- **Done (no more backend coding required for MVP):** Modules 1–14, PostgreSQL schema + 12 migrations + `CHECK` constraints + `order_number_seq`, `openapi.yaml`, `README.md`, `HANDOVER.md`, 98 passing tests, and live dev/test provider adapters (Neon, Backblaze B2 proxy, Razorpay test mode, Resend email, TextBee SMS).
+- **Done (no more backend coding required for MVP):** Modules 1–14, PostgreSQL schema + 12 migrations + `CHECK` constraints + `order_number_seq`, `openapi.yaml`, `README.md`, `HANDOVER.md`, `verification/final.md`, **102 passing tests (33 files)**, live dev/test provider adapters (Neon, Backblaze B2 proxy, Razorpay test mode, Resend email, TextBee SMS), and **Expo Admin App live wiring verified on a physical Android phone**.
 - **Owned by frontend / DevOps team:**
   1. Provision production infrastructure & fill real production `.env` secrets.
   2. Switch **TextBee → DLT-registered Indian SMS vendor** (MSG91 / 2Factor / Fast2SMS) before real customer OTP/SMS traffic.
@@ -217,7 +217,7 @@ Before this backend existed, both apps used hardcoded sample arrays. This backen
 | :--- | :--- | :--- |
 | TypeScript (`npm run typecheck`) | **PASS** | `0` errors (`tsc --noEmit`) |
 | Production build (`npm run build`) | **PASS** | `prisma generate && tsc` compiles cleanly to `dist/` |
-| Automated tests (`npm test`) | **PASS** | **32 / 32 test files, 98 / 98 tests** |
+| Automated tests (`npm test`) | **PASS** | **33 / 33 test files, 102 / 102 tests** |
 | Database migrations | **PASS** | All **12 migrations** applied on Neon PostgreSQL |
 | Live concurrency race tests | **PASS** | Last-unit stock oversell, duplicate concurrent webhooks, concurrent over-refund, `FOR UPDATE SKIP LOCKED` worker claim |
 | Live Backblaze B2 upload + proxy | **PASS** | Presign → direct `PUT 200` → proxy `GET 200` (exact bytes) |
@@ -313,7 +313,7 @@ Because `backend/` includes its own **`backend/.gitignore`**, it is completely s
    /android
    ```
 2. **Root `.gitignore`:** Must ignore `.env`, `.env.*` (keeping `!.env.example`), `node_modules/`, `dist/`, `logs/`, `*.log`, `coverage/`, `/ios`, `/android`, and native signing keys.
-3. **Root `jsconfig.json`:** Must exclude `backend` so VS Code / editors never confuse mobile `@/*` path imports with backend TypeScript:
+3. **Root `jsconfig.json` & `tsconfig.json`:** Keep `"@/*": ["./src/*"]` and exclude `backend` in **both** files! If a bare `tsconfig.json` exists without `paths`, Expo/Metro overrides `jsconfig.json` and breaks `@/` imports (and `backend/tsconfig.json` sets `"typeRoots": ["./node_modules/@types"]` so React Native types never leak into Node builds):
    ```json
    {
      "compilerOptions": {
@@ -822,7 +822,7 @@ npm run dev                  # Starts on http://localhost:4000
 Run checks before every commit/PR:
 ```bash
 npm run typecheck            # Must exit 0
-npm test                     # 32 test files, 98 tests (all fast, no DB/network needed)
+npm test                     # 33 test files, 102 tests (all fast, no DB/network needed)
 npm run build                # prisma generate + tsc -> dist/
 ```
 
@@ -933,3 +933,38 @@ Then confirm end-to-end:
 - [ ] PDF invoice (`GET /api/v1/orders/:id/invoice`) downloads as valid `application/pdf`
 - [ ] Disabling a test staff account immediately invalidates its access & refresh tokens (`401`)
 - [ ] Sentry captures a test error (if `SENTRY_DSN` is set)
+
+---
+
+## 20. Expo Admin App Live Wiring & Physical-Phone Verification (Dec 2026)
+
+Full details: [verification/final.md](./verification/final.md) · [01-root-cause-analysis.md](./verification/01-root-cause-analysis.md) · [02-frontend-wiring-guide.md](./verification/02-frontend-wiring-guide.md) · [03-end-to-end-flows.md](./verification/03-end-to-end-flows.md) · [04-verification-results.md](./verification/04-verification-results.md)
+
+### Why Product Listing Previously Failed (Summary of All 12 Fixes)
+1. **Demo-only stores:** `useAppStore.js` & `useAuthStore.js` were hardcoded to `src/demo/*` (now dual-mode via `EXPO_PUBLIC_USE_MOCK_DATA`).
+2. **Product mapper mismatch:** Sent flat `{ price, mrp, stock, sizes }`, `schoolId: ""`, label categories, numeric `size`, and dropped `variantId` (now emits exact `variants[]`, `classLevels[]`, canonical slug, `schoolId: null`, `inSet`, string `size`).
+3. **School mapper mismatch:** Sent `affiliationBoard` / `classes` and dropped `logoUrl` (now sends `board`, `classLevels[]`, `logoUrl`).
+4. **Wrong HTTP verb:** `productsRepository.update` & `schoolsRepository.update` called `PUT` instead of **`PATCH`** (`404`).
+5. **Missing client capabilities:** Added all missing endpoints, `AUTH_REFRESH_TOKEN_KEY`, single-flight `401` token refresh, `X-Total-Count` extraction (`requestWithMeta` / `getWithMeta`), and presigned upload helper.
+6. **Backend dev proxy URL:** Added `src/validators/imageUrl.ts` — strictly **`https://`** in production; permits `http://localhost`, `127.0.0.1`, `10.0.2.2` only when `!isProduction`.
+7. **Root `tsconfig.json` `@/*` alias:** Expo auto-generated a bare `tsconfig.json` that overrode `jsconfig.json` and broke `@/components/layout` — fixed by keeping `"@/*": ["./src/*"]` in **both** `tsconfig.json` and `jsconfig.json`.
+8. **Android `"File not found"` image upload:** React Native `fetch(fileUri).blob()` uploaded 14 bytes of ASCII `"File not found"` to Backblaze B2 as `image/jpeg`. Installed `expo-file-system` (SDK 58) and switched `uploadImageAsset()` to native `new File(uri).upload(..., UploadType.BINARY_CONTENT)` with JPEG/PNG/WebP magic-byte checks before presigning.
+9. **School logo & thumb rendering:** Rendered `school.logoUrl` (with fallback icon) in `SchoolRow.jsx` and `PartnerSchoolsCard.jsx`; reset `hasError` on `uri` change in `ProductThumb.jsx`.
+10. **Live-mode UI cleanup:** Switched `DEMO` chips to green `LIVE`, hid `Reset Demo Data` in live mode, removed hardcoded demo credentials from `login.jsx`, and cleaned live labels/alerts.
+11. **Orders/Exchanges refetch loops:** Removed `allOrders` / `allExchanges` from `useEffect` deps when `!USE_MOCK_DATA`.
+12. **`IN SET` & `Keep as draft` toggles:** Added `inSet` and `sizes[].color` to `AdminProductDto` (`src/services/productFormatters.ts`), fixed `StickyActionBar` right button (`handleSave(null)` instead of `handleSave(false)`), and made `Toggle.jsx` rows tappable.
+
+### Additional Troubleshooting Entries (From Live Phone Testing)
+| Symptom | Cause | Fix |
+| :--- | :--- | :--- |
+| `Unable to resolve "@/components/layout"` on `expo start` | Bare root `tsconfig.json` overrides `jsconfig.json` | Keep `"baseUrl": "."`, `"paths": { "@/*": ["./src/*"] }`, `"exclude": ["node_modules", "backend", "dist"]` in `tsconfig.json` and restart with `npx expo start -c` |
+| Uploaded image is 14 bytes (`"File not found"`) / fails to decode | React Native `fetch("file://").blob()` bug on Android | Use `expo-file-system` `new File(uri).upload(..., UploadType.BINARY_CONTENT)` (already implemented in `src/services/api/client.js`) |
+| `IN SET` toggle resets to OFF after saving & reopening | `AdminProductDto` omitted `inSet` | Fixed — `inSet` and `sizes[].color` are now returned by `/api/v1/admin/products` |
+| `Keep as draft` toggle ignored on Save | Bottom bar passed `draftOverride=false` | Fixed — right button calls `handleSave(null)` to respect the toggle |
+| `prisma generate` fails with `EPERM` on `query_engine-windows.dll.node` | Running `npm run dev` locks the DLL on Windows | Stop `npm run dev` before running `prisma generate` (use `npx tsc` for compile-only checks while dev server is running) |
+| `backend/` `tsc --noEmit` fails with `Cannot find type definition file for 'react'` | Parent Expo `node_modules/@types` leaked into backend | Fixed via `"typeRoots": ["./node_modules/@types"]` in `backend/tsconfig.json` |
+
+### Note for Frontend Team Using This Handbook
+- The backend **and** Expo Admin App wiring are verified end-to-end (Android emulator & physical phone).
+- For the separate **Next.js customer website**, follow the public APIs in [openapi.yaml](./openapi.yaml) (`GET /schools`, `GET /schools/:slug`, `GET /products`, `GET /products/:id`, `GET /categories`, `GET /banners`, `GET /bundles`, `GET /settings`) — every product published (`draft: false`) from the Admin App appears immediately.
+- For **physical-phone dev testing**, use `cloudflared tunnel --url http://localhost:4000`, set `STORAGE_PUBLIC_BASE_URL=https://<tunnel>/api/v1/uploads/files` temporarily in `backend/.env`, and pass `EXPO_PUBLIC_USE_MOCK_DATA=false` + `EXPO_PUBLIC_API_BASE_URL=https://<tunnel>` to `npx expo start -c`. Remember to revert `STORAGE_PUBLIC_BASE_URL` when done.

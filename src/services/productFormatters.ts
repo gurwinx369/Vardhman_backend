@@ -51,6 +51,7 @@ export interface AdminProductDto {
   mrp: number;
   stock: number;
   draft: boolean;
+  inSet: boolean;
   category: string;
   gender: string;
   sku: string;
@@ -60,6 +61,7 @@ export interface AdminProductDto {
   sizes: Array<{
     variantId: string;
     size: string;
+    color: string;
     stock: number;
   }>;
 }
@@ -148,6 +150,7 @@ export function toAdminProductDto(product: ProductWithRelations): AdminProductDt
     mrp: paiseToRupees(minMrpPaise),
     stock: totalStock,
     draft: product.draft,
+    inSet: product.inSet,
     category: product.category.slug,
     gender: product.gender,
     sku: variants[0]?.sku ?? '',
@@ -157,6 +160,7 @@ export function toAdminProductDto(product: ProductWithRelations): AdminProductDt
     sizes: variants.map((v) => ({
       variantId: v.id,
       size: v.size,
+      color: v.color,
       stock: v.stock,
     })),
   };

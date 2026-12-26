@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { paginationQuerySchema } from './pagination.schema';
+import { createImageUrlSchema } from './imageUrl';
 
 export const SCHOOL_BOARDS = ['CBSE', 'ICSE', 'STATE', 'CAMBRIDGE', 'IB'] as const;
 
@@ -21,21 +22,7 @@ export const CANONICAL_CLASS_LEVELS = [
   '12',
 ] as const;
 
-const httpsUrlSchema = z
-  .string()
-  .trim()
-  .max(1000)
-  .refine(
-    (v) => {
-      try {
-        const u = new URL(v);
-        return u.protocol === 'https:';
-      } catch {
-        return false;
-      }
-    },
-    { message: 'logoUrl must be a valid https:// URL' }
-  );
+const logoUrlSchema = createImageUrlSchema('logoUrl');
 
 const slugSchema = z
   .string()
@@ -86,7 +73,7 @@ export const createSchoolSchema = z.object({
   type: z.string().trim().max(50).nullable().optional(),
   address: z.string().trim().max(300).nullable().optional(),
   location: z.string().trim().max(120).nullable().optional(),
-  logoUrl: httpsUrlSchema.nullable().optional(),
+  logoUrl: logoUrlSchema.nullable().optional(),
   uniformColors: uniformColorsSchema.optional(),
   classLevels: classLevelsSchema.optional(),
   showInCustomerApp: z.boolean().optional(),
@@ -103,7 +90,7 @@ export const updateSchoolSchema = z
     type: z.string().trim().max(50).nullable().optional(),
     address: z.string().trim().max(300).nullable().optional(),
     location: z.string().trim().max(120).nullable().optional(),
-    logoUrl: httpsUrlSchema.nullable().optional(),
+    logoUrl: logoUrlSchema.nullable().optional(),
     uniformColors: uniformColorsSchema.optional(),
     classLevels: classLevelsSchema.optional(),
     showInCustomerApp: z.boolean().optional(),

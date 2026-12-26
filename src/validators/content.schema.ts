@@ -1,22 +1,10 @@
 import { z } from 'zod';
 import { paginationQuerySchema } from './pagination.schema';
+import { createImageUrlSchema } from './imageUrl';
 
 export const COUPON_TYPES = ['percent', 'fixed'] as const;
 
-const httpsUrlSchema = z
-  .string()
-  .trim()
-  .max(1000)
-  .refine(
-    (v) => {
-      try {
-        return new URL(v).protocol === 'https:';
-      } catch {
-        return false;
-      }
-    },
-    { message: 'imageUrl must be a valid https:// URL' }
-  );
+const imageUrlSchema = createImageUrlSchema('imageUrl');
 
 const couponCodeSchema = z
   .string()
@@ -133,7 +121,7 @@ export const updateBundleSchema = z
   });
 
 export const createBannerSchema = z.object({
-  imageUrl: httpsUrlSchema,
+  imageUrl: imageUrlSchema,
   title: z.string().trim().min(1).max(150),
   alt: z.string().trim().min(1).max(200),
   sortOrder: z.coerce.number().int().min(0).max(1000).default(0),
@@ -142,7 +130,7 @@ export const createBannerSchema = z.object({
 
 export const updateBannerSchema = z
   .object({
-    imageUrl: httpsUrlSchema.optional(),
+    imageUrl: imageUrlSchema.optional(),
     title: z.string().trim().min(1).max(150).optional(),
     alt: z.string().trim().min(1).max(200).optional(),
     sortOrder: z.coerce.number().int().min(0).max(1000).optional(),

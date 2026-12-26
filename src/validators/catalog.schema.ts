@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { paginationQuerySchema } from './pagination.schema';
 import { CANONICAL_CLASS_LEVELS } from './school.schema';
+import { createImageUrlSchema } from './imageUrl';
 
 export const GENDERS = ['Boys', 'Girls', 'Unisex'] as const;
 
@@ -12,20 +13,7 @@ export const STAGE_CLASS_MAP: Record<string, string[]> = {
   senior: ['11', '12'],
 };
 
-const httpsUrlSchema = z
-  .string()
-  .trim()
-  .max(1000)
-  .refine(
-    (v) => {
-      try {
-        return new URL(v).protocol === 'https:';
-      } catch {
-        return false;
-      }
-    },
-    { message: 'Image URL must be a valid https:// URL' }
-  );
+const imageUrlSchema = createImageUrlSchema('Image URL');
 
 const categorySlugSchema = z
   .string()
@@ -117,7 +105,7 @@ export const createProductSchema = z
       .optional(),
     draft: z.boolean().default(false),
     inSet: z.boolean().default(false),
-    photos: z.array(httpsUrlSchema).max(8).optional(),
+    photos: z.array(imageUrlSchema).max(8).optional(),
     variants: z.array(variantInputSchema).min(1, 'At least one variant is required').max(50),
   })
   .superRefine((data, ctx) => validateUniqueVariants(data.variants, ctx));
@@ -141,7 +129,7 @@ export const updateProductSchema = z
       .optional(),
     draft: z.boolean().optional(),
     inSet: z.boolean().optional(),
-    photos: z.array(httpsUrlSchema).max(8).optional(),
+    photos: z.array(imageUrlSchema).max(8).optional(),
     variants: z.array(variantInputSchema).min(1).max(50).optional(),
   })
   .superRefine((data, ctx) => {

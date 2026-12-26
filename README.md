@@ -4,10 +4,14 @@ REST API powering both the **Customer Website (Next.js)** and **Admin App (Expo 
 
 - **API prefix:** `/api/v1`
 - **API contract:** [openapi.yaml](./openapi.yaml) (OpenAPI 3.1.0 — 62 paths / 80 operations)
+- **Fullstack verification report:** [verification/final.md](./verification/final.md) *(root causes, Expo wiring, live Neon + B2 + physical-phone results)*
+- **Complete engineering handbook:** [HANDOVER.md](./HANDOVER.md)
 - **Response style:** Bare JSON objects and arrays (no `{ data }` or `{ items }` wrapper)
 - **Pagination:** `?page=1&limit=20` with total count in the `X-Total-Count` response header
 - **Errors:** `{ code, message, details }` with `X-Request-Id` on every response
 - **Money & sizes:** Integer **paise** in PostgreSQL / **rupees** in API JSON; sizes are always **strings**; admin order responses serialize DB status `placed` as `"new"`.
+- **Image URL security:** `src/validators/imageUrl.ts` enforces **`https://` strictly in production**; non-production (`dev`/`test`) also permits `http://localhost`, `http://127.0.0.1`, and `http://10.0.2.2` for the local Backblaze B2 proxy.
+- **Admin product DTO fields:** `GET/POST/PATCH /api/v1/admin/products` returns `inSet` (boolean) and `sizes[].color` (string) alongside `variantId`, `size`, and `stock` so Admin edits never overwrite those values.
 
 ---
 
@@ -75,7 +79,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 | `npm run build` | `prisma generate && tsc` → compiles to `dist/` |
 | `npm start` | Run compiled production build (`node dist/server.js`) |
 | `npm run typecheck` | TypeScript check (`tsc --noEmit`) |
-| `npm test` | Run Vitest unit & HTTP integration tests |
+| `npm test` | Run Vitest unit & HTTP integration tests (**33 files / 102 tests**) |
 | `npm run prisma:generate` | Regenerate Prisma Client |
 | `npm run prisma:migrate` | Create & apply dev migrations |
 | `npm run prisma:migrate:deploy` | Apply committed migrations in staging/prod |
@@ -98,16 +102,60 @@ This folder has its own `.gitignore` so it works safely as a **standalone backen
    This guarantees server code, Prisma schemas, and local `.env` files are **never uploaded into mobile builds**.
 2. **Root `.gitignore`**  
    Keep `.env`, `.env.*`, `!.env.example`, `node_modules/`, `dist/`, `logs/`, `*.log`, and `coverage/` ignored across both mobile and backend.
-3. **Root `jsconfig.json`**  
-   Exclude `backend/` so editor IntelliSense never mixes mobile `@/*` path aliases with backend TypeScript:
+3. **Root `jsconfig.json` & `tsconfig.json`**  
+   Keep `"@/*": ["./src/*"]` and exclude `backend/` in **both** files! If `tsconfig.json` exists without `paths`, Expo/Metro overrides `jsconfig.json` and fails with `Unable to resolve "@/components/layout"`.
    ```json
    {
+     "extends": "expo/tsconfig.base",
      "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["./src/*"] } },
      "exclude": ["node_modules", "backend", "dist"]
    }
    ```
+   *(Backend also sets `"typeRoots": ["./node_modules/@types"]` in `backend/tsconfig.json` so React Native types never leak into Node/Express builds.)*
 4. **Root `.env` / `.env.example`**  
    Keep **only public `EXPO_PUBLIC_*` variables** at the repo root (`EXPO_PUBLIC_API_BASE_URL`, `EXPO_PUBLIC_USE_MOCK_DATA`). Anything prefixed with `EXPO_PUBLIC_` is bundled into the mobile app — **never** put backend secrets at the root.
+
+---
+
+## Testing With the Expo Admin App (Emulator & Physical Phone)
+
+Full walkthrough and screenshots/results: [verification/final.md](./verification/final.md) · [verification/02-frontend-wiring-guide.md](./verification/02-frontend-wiring-guide.md)
+
+### Android Emulator (No Tunnel Needed)
+```powershell
+# Terminal 1 — Backend
+cd backend
+npm run dev
+
+# Terminal 2 — Expo Admin App
+cd ..
+$env:EXPO_PUBLIC_USE_MOCK_DATA="false"
+$env:EXPO_PUBLIC_API_BASE_URL="http://10.0.2.2:4000"
+npx expo start --android -c
+```
+
+### Physical Android Phone (Expo Go + Free Cloudflare Quick Tunnel)
+`localhost` and raw `http://192.168.x.x` image URLs are blocked by the backend validator — use a free HTTPS tunnel:
+```powershell
+# Terminal 1 — Tunnel (no account required)
+cloudflared tunnel --url http://localhost:4000
+# Copy the https://<random>.trycloudflare.com URL
+
+# Temporarily update ONLY this line in backend/.env:
+# STORAGE_PUBLIC_BASE_URL=https://<random>.trycloudflare.com/api/v1/uploads/files
+
+# Terminal 2 — Backend
+cd backend
+npm run dev
+
+# Terminal 3 — Expo Go
+cd ..
+$env:EXPO_PUBLIC_USE_MOCK_DATA="false"
+$env:EXPO_PUBLIC_API_BASE_URL="https://<random>.trycloudflare.com"
+npx expo start -c
+```
+> **Cleanup:** Press `Ctrl + C` in all 3 terminals, revert `STORAGE_PUBLIC_BASE_URL` back to `http://localhost:4000/api/v1/uploads/files`, and delete any temporary test schools/products from the app.
+> **Image upload note:** The Admin App uses `expo-file-system` (`new File(uri).upload(..., UploadType.BINARY_CONTENT)`) with JPEG/PNG/WebP magic-byte validation on Android/iOS instead of `fetch(fileUri).blob()` (which uploads a 14-byte `"File not found"` payload on Android).
 
 ---
 
