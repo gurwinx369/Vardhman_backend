@@ -15,11 +15,11 @@ import type { ProfileUserRecord, UserStore } from '../../repositories/UserReposi
 function makeUserApp() {
   const secret = 'a'.repeat(40);
   const custA: User = {
-    id: randomUUID(), name: 'Asha', phone: '+919876543210', email: null,
+    id: randomUUID(), name: 'Asha', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543210', email: null,
     role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
   };
   const custB: User = {
-    id: randomUUID(), name: 'Ravi', phone: '+919876543211', email: null,
+    id: randomUUID(), name: 'Ravi', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543211', email: null,
     role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
   };
   const users = [custA, custB];

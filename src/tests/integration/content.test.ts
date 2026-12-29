@@ -16,11 +16,11 @@ function makeContentApp() {
   const secret = 'a'.repeat(40);
   const users: Record<'customer' | 'admin', User> = {
     customer: {
-      id: randomUUID(), name: 'Cust', phone: '+919876543210', email: null,
+      id: randomUUID(), name: 'Cust', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543210', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     admin: {
-      id: randomUUID(), name: 'Admin', phone: null, email: 'admin@v.test',
+      id: randomUUID(), name: 'Admin', username: null, googleSub: null, emailVerifiedAt: null, phone: null, email: 'admin@v.test',
       role: 'admin', passwordHash: 'h', active: true, createdAt: new Date(), updatedAt: new Date(),
     },
   };
@@ -28,7 +28,7 @@ function makeContentApp() {
   const coupons: Coupon[] = [];
   const banners: Banner[] = [];
   let settings: Setting = {
-    id: 1, deliveryFee: 4000, freeDeliveryAbove: 99900, exchangeDays: 7, dailyRevenueTarget: 2500000, updatedAt: new Date(),
+    id: 1, deliveryFee: 4000, freeDeliveryAbove: 99900, exchangeDays: 7, dailyRevenueTarget: 2500000, shopContactPhone: null, updatedAt: new Date(),
   };
 
   const store: ContentStore = {

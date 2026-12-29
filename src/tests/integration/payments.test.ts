@@ -31,11 +31,11 @@ function makePaymentsApp() {
   const secret = 'a'.repeat(40);
   const users: Record<'a' | 'b', User> = {
     a: {
-      id: randomUUID(), name: 'Parent A', phone: '+919876543210', email: null,
+      id: randomUUID(), name: 'Parent A', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543210', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     b: {
-      id: randomUUID(), name: 'Parent B', phone: '+919876543211', email: null,
+      id: randomUUID(), name: 'Parent B', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543211', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
   };
@@ -62,7 +62,7 @@ function makePaymentsApp() {
   ];
 
   const settings: Setting = {
-    id: 1, deliveryFee: 5_000, freeDeliveryAbove: 100_000, exchangeDays: 7, dailyRevenueTarget: 0, updatedAt: new Date(),
+    id: 1, deliveryFee: 5_000, freeDeliveryAbove: 100_000, exchangeDays: 7, dailyRevenueTarget: 0, shopContactPhone: null, updatedAt: new Date(),
   };
 
   const orders: OrderWithPaymentAndItems[] = [];
@@ -115,6 +115,12 @@ function makePaymentsApp() {
         trackingNumber: null,
         eta: null,
         cancelReason: null,
+        deliveryDateTime: null,
+        adminContactPhone: null,
+        acceptedAt: null,
+        acceptedById: null,
+        rejectedAt: null,
+        rejectedById: null,
         idempotencyKey: input.idempotencyKey,
         createdAt: now,
         updatedAt: now,
@@ -133,6 +139,14 @@ function makePaymentsApp() {
     transitionOrderStatus: async () => {
       throw new Error('unused');
     },
+    acceptOrderAtomic: async () => {
+      throw new Error('unused');
+    },
+    rejectOrderAtomic: async () => {
+      throw new Error('unused');
+    },
+    markPaymentNeedsManualRefund: async () => undefined,
+    findActorPhone: async () => null,
   };
 
   const paymentStore: PaymentStore = {

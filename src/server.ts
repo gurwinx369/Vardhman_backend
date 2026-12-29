@@ -11,6 +11,7 @@ import { AuthRepository } from './repositories/AuthRepository';
 import { AuthService } from './services/authService';
 import { AuthController } from './controllers/AuthController';
 import { DevEmailSender, DevOtpSender } from './services/senders';
+import { GoogleAuthLibraryVerifier } from './services/googleTokenVerifier';
 import { HybridNotificationSender, ResendEmailSender } from './services/resendEmailSender';
 import { TextBeeSmsSender } from './services/textBeeSmsSender';
 import { DevStorageProvider, S3StorageProvider } from './services/storageProvider';
@@ -56,6 +57,14 @@ import { DashboardController } from './controllers/DashboardController';
 import { StaffRepository } from './repositories/StaffRepository';
 import { StaffService } from './services/staffService';
 import { StaffController } from './controllers/StaffController';
+import { PincodeRepository } from './repositories/PincodeRepository';
+import { PincodeService } from './services/pincodeService';
+import { PincodeController } from './controllers/PincodeController';
+import { DeviceRepository } from './repositories/DeviceRepository';
+import { DeviceService } from './services/deviceService';
+import { DeviceController } from './controllers/DeviceController';
+import { DevPushSender, FirebasePushSender } from './services/pushSender';
+import { InMemoryOrderEventBus } from './services/orderEventBus';
 import { HttpCacheRevalidator, NoopCacheRevalidator } from './services/cacheRevalidator';
 import { createAuthMiddleware } from './middleware/authMiddleware';
 import { createApp } from './app';
@@ -87,7 +96,17 @@ const resendEmailSender = config.notifications.emailApiKey
     )
   : null;
 const emailSender = resendEmailSender ?? new DevEmailSender(logger, config.isProduction);
-const authService = new AuthService(authRepository, otpSender, emailSender, config.auth);
+const googleTokenVerifier =
+  config.auth.googleClientIds.length > 0
+    ? new GoogleAuthLibraryVerifier(config.auth.googleClientIds)
+    : undefined;
+const authService = new AuthService(
+  authRepository,
+  otpSender,
+  emailSender,
+  config.auth,
+  googleTokenVerifier
+);
 const authController = new AuthController(authService, {
   isProduction: config.isProduction,
   accessTokenTtlSec: config.auth.accessTokenTtlSec,
@@ -130,6 +149,18 @@ const catalogService = new CatalogService(
 );
 const catalogController = new CatalogController(catalogService);
 
+// Device push token module (mobile FCM + web push)
+const deviceRepository = new DeviceRepository(prisma);
+const deviceService = new DeviceService(deviceRepository);
+const deviceController = new DeviceController(deviceService);
+const pushSender = config.notifications.pushConfigured
+  ? new FirebasePushSender({
+      projectId: config.notifications.firebaseProjectId,
+      clientEmail: config.notifications.firebaseClientEmail,
+      privateKey: config.notifications.firebasePrivateKey,
+    })
+  : new DevPushSender(logger, config.isProduction);
+
 // Notifications module (staff alerts + PostgreSQL outbox worker)
 const notificationRepository = new NotificationRepository(prisma);
 const devNotificationSender = new DevNotificationSender(logger, config.isProduction);
@@ -140,7 +171,8 @@ const notificationSender = resendEmailSender
 const notificationService = new NotificationService(
   notificationRepository,
   notificationSender,
-  logger
+  logger,
+  { deviceStore: deviceRepository, pushSender }
 );
 const notificationController = new NotificationController(notificationService);
 
@@ -154,9 +186,14 @@ const inventoryService = new InventoryService(
 );
 const inventoryController = new InventoryController(inventoryService);
 
+// Serviceable pincodes module (Bathinda district allowlist)
+const pincodeRepository = new PincodeRepository(prisma);
+const pincodeService = new PincodeService(pincodeRepository, auditService);
+const pincodeController = new PincodeController(pincodeService);
+
 // User account, addresses, cart & wishlist module
 const userRepository = new UserRepository(prisma);
-const userService = new UserService(userRepository);
+const userService = new UserService(userRepository, pincodeService);
 const userController = new UserController(userService);
 
 // Content module (coupons, bundles, banners, settings)
@@ -177,22 +214,14 @@ const paymentGateway = config.payments.isConfigured
       webhookSecret: config.payments.razorpayWebhookSecret || undefined,
     });
 const paymentRepository = new PaymentRepository(prisma);
-const paymentService = new PaymentService(paymentRepository, paymentGateway, logger, {
-  timeoutMs: config.payments.timeoutMs,
-});
-const paymentController = new PaymentController(paymentService);
-
-// Orders & checkout module
-const orderRepository = new OrderRepository(prisma);
-const orderService = new OrderService(
-  orderRepository,
-  contentService,
-  userService,
-  paymentService,
-  notificationService,
-  auditService
+const paymentService = new PaymentService(
+  paymentRepository,
+  paymentGateway,
+  logger,
+  { timeoutMs: config.payments.timeoutMs },
+  notificationService
 );
-const orderController = new OrderController(orderService);
+const paymentController = new PaymentController(paymentService);
 
 // After-sale module (cancel, exchange, refund, PDF invoice)
 const afterSaleRepository = new AfterSaleRepository(prisma);
@@ -204,6 +233,23 @@ const afterSaleService = new AfterSaleService(
   auditService
 );
 const afterSaleController = new AfterSaleController(afterSaleService);
+
+// Orders & checkout module (with live SSE OrderEventBus)
+const orderEventBus = new InMemoryOrderEventBus();
+const orderRepository = new OrderRepository(prisma);
+const orderService = new OrderService(
+  orderRepository,
+  contentService,
+  userService,
+  paymentService,
+  notificationService,
+  auditService,
+  pincodeService,
+  afterSaleService,
+  config.payments.autoRefundOnReject,
+  orderEventBus
+);
+const orderController = new OrderController(orderService, config.sse.heartbeatMs);
 
 // Dashboard module (IST KPIs)
 const dashboardRepository = new DashboardRepository(prisma);
@@ -239,6 +285,8 @@ const app = createApp(config, {
   notificationController,
   dashboardController,
   staffController,
+  pincodeController,
+  deviceController,
 });
 
 const timeoutJob = config.isTest

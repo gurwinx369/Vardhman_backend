@@ -4,6 +4,7 @@ import { requireRole } from '../middleware/roleMiddleware';
 import { validateMiddleware } from '../middleware/validateMiddleware';
 import { asyncErrorWrapper } from '../utils/asyncErrorWrapper';
 import {
+  adminResetPasswordSchema,
   createStaffSchema,
   staffIdParamSchema,
   staffListQuerySchema,
@@ -37,6 +38,13 @@ export function createAdminStaffRoutes(
     ...adminGuard,
     validateMiddleware({ params: staffIdParamSchema, body: updateStaffSchema }),
     asyncErrorWrapper((req, res, next) => controller.update(req, res, next))
+  );
+
+  router.post(
+    '/:id/reset-password',
+    ...adminGuard,
+    validateMiddleware({ params: staffIdParamSchema, body: adminResetPasswordSchema }),
+    asyncErrorWrapper((req, res, next) => controller.resetPassword(req, res, next))
   );
 
   return router;

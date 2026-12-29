@@ -9,12 +9,17 @@ import type { UserService, CartDto } from './userService';
 import type { CheckoutPaymentDto, PaymentService } from './paymentService';
 import type { EventNotifier } from './notificationService';
 import type { AuditLogger } from './auditService';
+import type { PincodeChecker } from './pincodeService';
+import type { AfterSaleService } from './afterSaleService';
+import type { OrderEventBus } from './orderEventBus';
 import { Sentry } from '../instrument';
 import type {
+  AcceptOrderInput,
   AdminOrderListQuery,
   CheckoutQuoteInput,
   CreateOrderInput,
   CustomerOrderListQuery,
+  RejectOrderInput,
   UpdateOrderStatusInput,
 } from '../validators/order.schema';
 import { AppError } from '../utils/AppError';
@@ -22,12 +27,14 @@ import { buildPagination } from '../utils/pagination';
 import { paiseToRupees } from '../utils/money';
 
 export const ALLOWED_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
-  placed: ['packed', 'cancelled'],
+  placed: ['accepted', 'rejected', 'cancelled'],
+  accepted: ['packed', 'cancelled'],
   packed: ['shipped', 'cancelled'],
   shipped: ['out_for_delivery'],
   out_for_delivery: ['delivered'],
   delivered: [],
   cancelled: [],
+  rejected: [],
 };
 
 export function apiStatusToDb(status: string): OrderStatus {
@@ -62,6 +69,11 @@ export interface OrderDto {
   trackingNumber: string | null;
   eta: string | null;
   cancelReason: string | null;
+  deliveryDateTime: string | null;
+  adminContactPhone: string | null;
+  acceptedAt: string | null;
+  rejectedAt: string | null;
+  needsManualRefund?: boolean;
   createdAt: string;
   updatedAt: string;
   items: Array<{
@@ -110,6 +122,7 @@ export interface CheckoutQuoteDto {
   total: number;
   couponCode: string | null;
   hasStockIssues: boolean;
+  serviceable?: boolean;
 }
 
 function toOrderDto(order: OrderWithDetails, forAdmin: boolean): OrderDto {
@@ -130,6 +143,11 @@ function toOrderDto(order: OrderWithDetails, forAdmin: boolean): OrderDto {
     trackingNumber: order.trackingNumber,
     eta: order.eta,
     cancelReason: order.cancelReason,
+    deliveryDateTime: order.deliveryDateTime ? order.deliveryDateTime.toISOString() : null,
+    adminContactPhone: order.adminContactPhone ?? null,
+    acceptedAt: order.acceptedAt ? order.acceptedAt.toISOString() : null,
+    rejectedAt: order.rejectedAt ? order.rejectedAt.toISOString() : null,
+    ...(order.payment ? { needsManualRefund: order.payment.needsManualRefund } : {}),
     createdAt: order.createdAt.toISOString(),
     updatedAt: order.updatedAt.toISOString(),
     items: order.items.map((it) => ({
@@ -191,8 +209,38 @@ export class OrderService {
     private readonly cartService: Pick<UserService, 'saveCart'>,
     private readonly paymentService?: Pick<PaymentService, 'createGatewayOrderForOrder'>,
     private readonly notifier?: Pick<EventNotifier, 'notifyNewOrder' | 'notifyOrderStatusChanged'>,
-    private readonly auditLogger?: AuditLogger
+    private readonly auditLogger?: AuditLogger,
+    private readonly pincodeChecker?: PincodeChecker,
+    private readonly refundProcessor?: Pick<AfterSaleService, 'issueRefund'>,
+    private readonly autoRefundOnReject = true,
+    private readonly orderEventBus?: OrderEventBus
   ) {}
+
+  private publishOrderUpdated(order: OrderWithDetails, needsManualRefundOverride?: boolean): void {
+    if (!this.orderEventBus) return;
+    this.orderEventBus.publish({
+      id: order.id,
+      number: order.number,
+      status: dbStatusToCustomerApi(order.status),
+      deliveryDateTime: order.deliveryDateTime ? order.deliveryDateTime.toISOString() : null,
+      adminContactPhone: order.adminContactPhone ?? null,
+      cancelReason: order.cancelReason ?? null,
+      ...(needsManualRefundOverride !== undefined
+        ? { needsManualRefund: needsManualRefundOverride }
+        : order.payment
+        ? { needsManualRefund: order.payment.needsManualRefund }
+        : {}),
+      updatedAt: order.updatedAt.toISOString(),
+    });
+  }
+
+  subscribeOrderUpdates(
+    orderId: string,
+    listener: (event: import('./orderEventBus').OrderUpdatedEvent) => void
+  ): () => void {
+    if (!this.orderEventBus) return () => undefined;
+    return this.orderEventBus.subscribe(orderId, listener);
+  }
 
   async quote(userId: string, input: CheckoutQuoteInput): Promise<CheckoutQuoteDto> {
     const merged = mergeOrderItems(input.items);
@@ -243,6 +291,10 @@ export class OrderService {
       settings.freeDeliveryAbove
     );
     const totalPaise = Math.max(0, subtotalPaise - discountPaise + deliveryFeePaise);
+    const serviceable =
+      input.pincode && this.pincodeChecker
+        ? await this.pincodeChecker.isServiceable(input.pincode)
+        : undefined;
 
     return {
       items: quotedItems,
@@ -252,6 +304,7 @@ export class OrderService {
       total: paiseToRupees(totalPaise),
       couponCode: appliedCode,
       hasStockIssues,
+      ...(serviceable !== undefined ? { serviceable } : {}),
     };
   }
 
@@ -275,10 +328,13 @@ export class OrderService {
       return { order: dto, created: false };
     }
 
-    // 2. Verify address belongs to authenticated user (IDOR safe -> 404)
+    // 2. Verify address belongs to authenticated user (IDOR safe -> 404) & still serviceable
     const address = await this.orderStore.findUserAddress(userId, input.addressId);
     if (!address) {
       throw new AppError(404, 'NOT_FOUND', 'Address not found');
+    }
+    if (this.pincodeChecker) {
+      await this.pincodeChecker.assertServiceable(address.pincode);
     }
 
     // 3. Recompute all prices strictly from database (ignore any client-sent prices/totals)
@@ -362,7 +418,7 @@ export class OrderService {
       dto.payment = null;
     }
 
-    if (created && this.notifier) {
+    if (created && order.paymentMethod === 'cod' && this.notifier) {
       await this.notifier.notifyNewOrder(order.id).catch((err) => {
         Sentry.captureException(err, { extra: { orderId: order.id, hook: 'notifyNewOrder' } });
       });
@@ -484,6 +540,159 @@ export class OrderService {
       });
     }
 
+    this.publishOrderUpdated(updated);
     return toOrderDto(updated, true);
+  }
+
+  async acceptOrder(
+    orderId: string,
+    actorId: string,
+    input: AcceptOrderInput
+  ): Promise<OrderDto> {
+    const order = await this.orderStore.findAdminOrderById(orderId);
+    if (!order) throw new AppError(404, 'NOT_FOUND', 'Order not found');
+    if (order.status !== 'placed') {
+      throw new AppError(
+        409,
+        'INVALID_STATUS_TRANSITION',
+        `Cannot accept order in "${dbStatusToAdminApi(order.status)}" status`
+      );
+    }
+
+    // Prefer shared shop contact phone; fall back to accepting actor's phone
+    const settings = await this.orderStore.getSettings();
+    const adminContactPhone =
+      settings.shopContactPhone?.trim() || (await this.orderStore.findActorPhone(actorId)) || null;
+
+    const updated = await this.orderStore.acceptOrderAtomic({
+      orderId,
+      actorId,
+      deliveryDateTime: input.deliveryDateTime,
+      adminContactPhone,
+      note: input.note,
+    });
+
+    if (this.notifier) {
+      await this.notifier
+        .notifyOrderStatusChanged(orderId, 'accepted', [], {
+          deliveryDateTime: updated.deliveryDateTime ? updated.deliveryDateTime.toISOString() : null,
+          adminContactPhone: updated.adminContactPhone,
+        })
+        .catch((err) => {
+          Sentry.captureException(err, { extra: { orderId, hook: 'notifyOrderAccepted' } });
+        });
+    }
+
+    if (this.auditLogger) {
+      await this.auditLogger.log({
+        actorId,
+        action: 'ORDER_ACCEPTED',
+        entity: 'order',
+        entityId: orderId,
+        before: { status: dbStatusToAdminApi(order.status) },
+        after: {
+          status: 'accepted',
+          deliveryDateTime: updated.deliveryDateTime?.toISOString() ?? null,
+          adminContactPhone: updated.adminContactPhone,
+        },
+      });
+    }
+
+    this.publishOrderUpdated(updated);
+    return toOrderDto(updated, true);
+  }
+
+  async rejectOrder(
+    orderId: string,
+    actorId: string,
+    input: RejectOrderInput
+  ): Promise<OrderDto> {
+    const order = await this.orderStore.findAdminOrderById(orderId);
+    if (!order) throw new AppError(404, 'NOT_FOUND', 'Order not found');
+    if (order.status !== 'placed') {
+      throw new AppError(
+        409,
+        'INVALID_STATUS_TRANSITION',
+        `Cannot reject order in "${dbStatusToAdminApi(order.status)}" status`
+      );
+    }
+
+    const updated = await this.orderStore.rejectOrderAtomic({
+      orderId,
+      actorId,
+      reason: input.reason,
+      items: order.items.map((it) => ({ variantId: it.variantId, qty: it.qty })),
+    });
+
+    // Refund handling for paid online orders (never rolls back rejection on failure)
+    let refundOutcome: 'refunded' | 'manual_review' | 'not_applicable' = 'not_applicable';
+    const isPaidOnline =
+      order.payment?.provider === 'razorpay' &&
+      (order.payment.status === 'paid' || order.payment.status === 'partially_refunded');
+
+    if (isPaidOnline) {
+      if (this.autoRefundOnReject && this.refundProcessor) {
+        try {
+          await this.refundProcessor.issueRefund(orderId, actorId, { reason: input.reason });
+          refundOutcome = 'refunded';
+        } catch (err) {
+          refundOutcome = 'manual_review';
+          Sentry.captureException(err, {
+            extra: { orderId, hook: 'autoRefundOnReject' },
+          });
+          await this.orderStore.markPaymentNeedsManualRefund(orderId).catch((markErr) => {
+            Sentry.captureException(markErr, {
+              extra: { orderId, hook: 'markPaymentNeedsManualRefund' },
+            });
+          });
+        }
+      } else {
+        refundOutcome = 'manual_review';
+        await this.orderStore.markPaymentNeedsManualRefund(orderId).catch((markErr) => {
+          Sentry.captureException(markErr, {
+            extra: { orderId, hook: 'markPaymentNeedsManualRefund' },
+          });
+        });
+      }
+    }
+
+    if (this.notifier) {
+      await this.notifier
+        .notifyOrderStatusChanged(orderId, 'rejected', [], { reason: input.reason })
+        .catch((err) => {
+          Sentry.captureException(err, { extra: { orderId, hook: 'notifyOrderRejected' } });
+        });
+    }
+
+    if (this.auditLogger) {
+      await this.auditLogger.log({
+        actorId,
+        action: 'ORDER_REJECTED',
+        entity: 'order',
+        entityId: orderId,
+        before: { status: dbStatusToAdminApi(order.status) },
+        after: {
+          status: 'rejected',
+          reason: input.reason,
+          refundOutcome,
+        },
+      });
+    }
+
+    const dto = toOrderDto(updated, true);
+    if (refundOutcome === 'manual_review') {
+      dto.needsManualRefund = true;
+      this.publishOrderUpdated(updated, true);
+    } else if (refundOutcome === 'refunded') {
+      const refreshed = await this.orderStore.findAdminOrderById(orderId);
+      if (refreshed) {
+        this.publishOrderUpdated(refreshed);
+        return toOrderDto(refreshed, true);
+      }
+      this.publishOrderUpdated(updated);
+    } else {
+      this.publishOrderUpdated(updated);
+    }
+    return dto;
   }
 }

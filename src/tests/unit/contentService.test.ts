@@ -15,6 +15,7 @@ function createHarness() {
     freeDeliveryAbove: 100000,
     exchangeDays: 7,
     dailyRevenueTarget: 5000000,
+    shopContactPhone: null,
     updatedAt: new Date(),
   };
 

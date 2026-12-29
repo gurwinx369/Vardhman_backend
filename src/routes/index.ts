@@ -13,6 +13,8 @@ import type { AfterSaleController } from '../controllers/AfterSaleController';
 import type { NotificationController } from '../controllers/NotificationController';
 import type { DashboardController } from '../controllers/DashboardController';
 import type { StaffController } from '../controllers/StaffController';
+import type { PincodeController } from '../controllers/PincodeController';
+import type { DeviceController } from '../controllers/DeviceController';
 import { createHealthRoutes } from './healthRoutes';
 import { createAuthRoutes } from './authRoutes';
 import { createPublicUploadRoutes, createUploadRoutes } from './uploadRoutes';
@@ -29,6 +31,8 @@ import {
 import { createAdminNotificationRoutes } from './notificationRoutes';
 import { createDashboardRoutes } from './dashboardRoutes';
 import { createAdminStaffRoutes } from './staffRoutes';
+import { createAdminPincodeRoutes, createPublicPincodeRoutes } from './pincodeRoutes';
+import { createDeviceRoutes } from './deviceRoutes';
 import {
   createAdminCategoryRoutes,
   createAdminProductRoutes,
@@ -52,6 +56,9 @@ export interface RouteDependencies {
   notificationController?: NotificationController;
   dashboardController?: DashboardController;
   staffController?: StaffController;
+  pincodeController?: PincodeController;
+  deviceController?: DeviceController;
+  enablePhoneOtp?: boolean;
   isTest?: boolean;
 }
 
@@ -66,6 +73,7 @@ export function createApiRouter(deps: RouteDependencies): Router {
         authController: deps.authController,
         authMiddleware: deps.authMiddleware,
         isTest: Boolean(deps.isTest),
+        enablePhoneOtp: deps.enablePhoneOtp,
       })
     );
   }
@@ -198,6 +206,20 @@ export function createApiRouter(deps: RouteDependencies): Router {
       '/admin/staff',
       createAdminStaffRoutes(deps.staffController, deps.authMiddleware)
     );
+  }
+
+  if (deps.pincodeController) {
+    router.use('/serviceable-pincodes', createPublicPincodeRoutes(deps.pincodeController));
+    if (deps.authMiddleware) {
+      router.use(
+        '/admin/serviceable-pincodes',
+        createAdminPincodeRoutes(deps.pincodeController, deps.authMiddleware)
+      );
+    }
+  }
+
+  if (deps.deviceController && deps.authMiddleware) {
+    router.use('/devices', createDeviceRoutes(deps.deviceController, deps.authMiddleware));
   }
 
   return router;

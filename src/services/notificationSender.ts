@@ -24,8 +24,16 @@ export function maskEmail(email: string): string {
   return `${head}***@${domain}`;
 }
 
+export function maskPushTarget(recipient: string): string {
+  if (recipient === 'staff:all') return 'staff:all';
+  if (recipient.startsWith('user:')) return `user:***${recipient.slice(-6)}`;
+  return '***';
+}
+
 export function maskRecipient(channel: MessageChannel, recipient: string): string {
-  return channel === 'sms' ? maskPhone(recipient) : maskEmail(recipient);
+  if (channel === 'sms') return maskPhone(recipient);
+  if (channel === 'push') return maskPushTarget(recipient);
+  return maskEmail(recipient);
 }
 
 /**

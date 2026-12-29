@@ -18,26 +18,26 @@ function makeApp() {
   const secret = 'a'.repeat(40);
   const users: Record<'customer' | 'staff' | 'admin', User> = {
     customer: {
-      id: randomUUID(), name: 'Cust', phone: '+919876543210', email: null,
+      id: randomUUID(), name: 'Cust', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543210', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     staff: {
-      id: randomUUID(), name: 'Staff', phone: null, email: 'staff@v.test',
+      id: randomUUID(), name: 'Staff', username: 'staff1', googleSub: null, emailVerifiedAt: null, phone: null, email: 'staff@v.test',
       role: 'staff', passwordHash: 'h', active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     admin: {
-      id: randomUUID(), name: 'Admin', phone: null, email: 'admin@v.test',
+      id: randomUUID(), name: 'Admin', username: 'admin1', googleSub: null, emailVerifiedAt: null, phone: null, email: 'admin@v.test',
       role: 'admin', passwordHash: 'h', active: true, createdAt: new Date(), updatedAt: new Date(),
     },
   };
 
   const staffRows: StaffRecord[] = [
     {
-      id: users.admin.id, name: 'Admin', email: 'admin@v.test', role: 'admin',
+      id: users.admin.id, name: 'Admin', username: 'admin1', email: 'admin@v.test', role: 'admin',
       active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     {
-      id: users.staff.id, name: 'Staff', email: 'staff@v.test', role: 'staff',
+      id: users.staff.id, name: 'Staff', username: 'staff1', email: 'staff@v.test', role: 'staff',
       active: true, createdAt: new Date(), updatedAt: new Date(),
     },
   ];
@@ -45,10 +45,11 @@ function makeApp() {
   const staffStore: StaffStore = {
     listStaff: async (skip, take) => ({ items: staffRows.slice(skip, skip + take), total: staffRows.length }),
     findByEmail: async (email) => staffRows.find((r) => r.email === email) ?? null,
+    findByUsername: async (username) => staffRows.find((r) => r.username === username) ?? null,
     findStaffById: async (id) => staffRows.find((r) => r.id === id) ?? null,
     createStaff: async (input) => {
       const r: StaffRecord = {
-        id: randomUUID(), name: input.name, email: input.email, role: input.role,
+        id: randomUUID(), name: input.name, username: input.username, email: input.email ?? null, role: input.role,
         active: true, createdAt: new Date(), updatedAt: new Date(),
       };
       staffRows.push(r);
@@ -60,6 +61,7 @@ function makeApp() {
       if (input.role !== undefined) r.role = input.role;
       return r;
     },
+    resetPasswordAndRevokeSessions: async (id) => staffRows.find((x) => x.id === id)!,
   };
 
   const dashboardController = new DashboardController(
@@ -129,8 +131,9 @@ describe('Modules 13 & 14 Dashboard + Staff HTTP integration', () => {
       actionItemsCount: 1,
     });
     expect((await request(app).get('/api/v1/admin/staff').set('Authorization', `Bearer ${tokStaff}`)).status).toBe(403);
-    expect((await request(app).post('/api/v1/admin/staff').set('Authorization', `Bearer ${tokStaff}`).send({ name: 'X', email: 'x@v.test' })).status).toBe(403);
+    expect((await request(app).post('/api/v1/admin/staff').set('Authorization', `Bearer ${tokStaff}`).send({ name: 'X', username: 'xuser', password: 'TempPassword!123' })).status).toBe(403);
     expect((await request(app).patch(`/api/v1/admin/staff/${staffId}`).set('Authorization', `Bearer ${tokStaff}`).send({ active: false })).status).toBe(403);
+    expect((await request(app).post(`/api/v1/admin/staff/${staffId}/reset-password`).set('Authorization', `Bearer ${tokStaff}`).send({ newPassword: 'NewStrongPassword!123' })).status).toBe(403);
 
     // Admin list -> bare array + X-Total-Count, no passwordHash
     const listRes = await request(app).get('/api/v1/admin/staff').set('Authorization', `Bearer ${tokAdmin}`);
@@ -139,12 +142,21 @@ describe('Modules 13 & 14 Dashboard + Staff HTTP integration', () => {
     expect(listRes.headers['x-total-count']).toBe('2');
     expect(listRes.body[0].passwordHash).toBeUndefined();
 
-    // Admin invite + disable
+    // Admin create username-only staff + reset password + disable
     const inv = await request(app)
       .post('/api/v1/admin/staff')
       .set('Authorization', `Bearer ${tokAdmin}`)
-      .send({ name: 'Invited Ops', email: 'ops2@v.test', role: 'staff' });
+      .send({ name: 'Invited Ops', username: 'ops2_user', password: 'InitPassword!123', role: 'staff' });
     expect(inv.status).toBe(201);
+    expect(inv.body.username).toBe('ops2_user');
+    expect(inv.body.email).toBeNull();
+
+    const rst = await request(app)
+      .post(`/api/v1/admin/staff/${inv.body.id}/reset-password`)
+      .set('Authorization', `Bearer ${tokAdmin}`)
+      .send({ newPassword: 'NewStrongPassword!456' });
+    expect(rst.status).toBe(200);
+    expect(rst.body).toEqual({ reset: true });
 
     const dis = await request(app)
       .patch(`/api/v1/admin/staff/${inv.body.id}`)

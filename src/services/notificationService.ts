@@ -8,6 +8,8 @@ import {
   maskRecipient,
   type NotificationMessageSender,
 } from './notificationSender';
+import type { DeviceStore } from '../repositories/DeviceRepository';
+import type { PushSender } from './pushSender';
 import type { NotificationListQuery } from '../validators/notification.schema';
 import { AppError } from '../utils/AppError';
 import { buildPagination } from '../utils/pagination';
@@ -25,11 +27,23 @@ export interface NotificationDto {
   time: string;
   body: string;
   tags: string[];
+  meta: Record<string, unknown> | null;
+}
+
+export interface OrderStatusNotificationExtra {
+  deliveryDateTime?: string | null;
+  adminContactPhone?: string | null;
+  reason?: string | null;
 }
 
 export interface EventNotifier {
   notifyNewOrder(orderId: string): Promise<void>;
-  notifyOrderStatusChanged(orderId: string, status: string, variantIds?: string[]): Promise<void>;
+  notifyOrderStatusChanged(
+    orderId: string,
+    status: string,
+    variantIds?: string[],
+    extra?: OrderStatusNotificationExtra
+  ): Promise<void>;
   notifyLowStockIfNeeded(variantId: string, now?: Date): Promise<void>;
   notifyExchangeRequest(exchangeId: string): Promise<void>;
 }
@@ -73,11 +87,23 @@ function toNotificationDto(row: NotificationWithRead, now: Date): NotificationDt
     time: row.createdAt.toISOString(),
     body: row.body,
     tags: row.tags,
+    meta:
+      row.meta && typeof row.meta === 'object' && !Array.isArray(row.meta)
+        ? (row.meta as Record<string, unknown>)
+        : null,
   };
 }
 
 function hourBucket(date: Date): string {
   return date.toISOString().slice(0, 13); // YYYY-MM-DDTHH
+}
+
+export interface PushDependencies {
+  deviceStore: Pick<
+    DeviceStore,
+    'listActiveTokensForStaff' | 'listActiveTokensForUser' | 'deactivateByTokens'
+  >;
+  pushSender: PushSender;
 }
 
 export class NotificationService implements EventNotifier {
@@ -86,7 +112,8 @@ export class NotificationService implements EventNotifier {
   constructor(
     private readonly store: NotificationStore,
     private readonly sender: NotificationMessageSender,
-    private readonly logger: Logger
+    private readonly logger: Logger,
+    private readonly pushDeps?: PushDependencies
   ) {}
 
   async listAdminNotifications(
@@ -135,19 +162,43 @@ export class NotificationService implements EventNotifier {
     });
 
     await this.enqueueCustomerMessage(ctx, 'order_placed', `order_placed:${ctx.id}`);
+
+    // Enqueue FCM push for staff/admin via outbox (tokens resolved live at send time)
+    if (this.pushDeps) {
+      await this.store.enqueueMessageIfNew({
+        channel: 'push',
+        recipient: 'staff:all',
+        template: 'new_order_push',
+        payload: {
+          orderId: ctx.id,
+          orderNumber: ctx.number,
+          title: `New order ${ctx.number}`,
+          body: `${ctx.customerName} placed order ${ctx.number} for Rs. ${amountRs} (${ctx.schoolShort}).`,
+          type: 'NEW_ORDER',
+          action: 'OPEN_PDF',
+        },
+        dedupeKey: `new_order_push:${ctx.id}`,
+        maxAttempts: 5,
+      });
+    }
   }
 
   async notifyOrderStatusChanged(
     orderId: string,
     status: string,
-    variantIds: string[] = []
+    variantIds: string[] = [],
+    extra?: OrderStatusNotificationExtra
   ): Promise<void> {
     const ctx = await this.store.findOrderContext(orderId);
-    if (ctx && ['shipped', 'out-for-delivery', 'delivered', 'cancelled'].includes(status)) {
+    if (
+      ctx &&
+      ['accepted', 'rejected', 'shipped', 'out-for-delivery', 'delivered', 'cancelled'].includes(status)
+    ) {
       await this.enqueueCustomerMessage(
         ctx,
         `order_${status.replace(/-/g, '_')}`,
-        `order_status:${ctx.id}:${status}`
+        `order_status:${ctx.id}:${status}`,
+        extra
       );
     }
 
@@ -201,6 +252,7 @@ export class NotificationService implements EventNotifier {
   private async enqueueCustomerMessage(
     ctx: {
       id: string;
+      userId?: string;
       number: string;
       totalPaise: number;
       status: string;
@@ -208,8 +260,60 @@ export class NotificationService implements EventNotifier {
       customerEmail: string | null;
     },
     template: string,
-    dedupeKey: string
+    dedupeKey: string,
+    extra?: OrderStatusNotificationExtra
   ): Promise<void> {
+    if (this.pushDeps && ctx.userId) {
+      const pushCopy: Record<string, { title: string; body: string }> = {
+        order_accepted: {
+          title: `Order Accepted — ${ctx.number}`,
+          body: extra?.adminContactPhone
+            ? `Your order ${ctx.number} is accepted. Contact: ${extra.adminContactPhone}.`
+            : `Your order ${ctx.number} has been accepted.`,
+        },
+        order_rejected: {
+          title: `Order Rejected — ${ctx.number}`,
+          body: extra?.reason
+            ? `Order ${ctx.number} was rejected: ${extra.reason}`
+            : `Order ${ctx.number} could not be accepted.`,
+        },
+        order_shipped: {
+          title: `Order Shipped — ${ctx.number}`,
+          body: `Your order ${ctx.number} has been shipped.`,
+        },
+        order_out_for_delivery: {
+          title: `Out for Delivery — ${ctx.number}`,
+          body: `Your order ${ctx.number} is out for delivery.`,
+        },
+        order_delivered: {
+          title: `Order Delivered — ${ctx.number}`,
+          body: `Your order ${ctx.number} has been delivered.`,
+        },
+        order_cancelled: {
+          title: `Order Cancelled — ${ctx.number}`,
+          body: `Your order ${ctx.number} has been cancelled.`,
+        },
+      };
+      const copy = pushCopy[template];
+      if (copy) {
+        await this.store.enqueueMessageIfNew({
+          channel: 'push',
+          recipient: `user:${ctx.userId}`,
+          template,
+          payload: {
+            orderId: ctx.id,
+            orderNumber: ctx.number,
+            title: copy.title,
+            body: copy.body,
+            type: 'ORDER_STATUS',
+            status: ctx.status,
+          },
+          dedupeKey: `${dedupeKey}:push`,
+          maxAttempts: 5,
+        });
+      }
+    }
+
     const channel = ctx.customerPhone ? 'sms' : ctx.customerEmail ? 'email' : null;
     const recipient = ctx.customerPhone ?? ctx.customerEmail;
     if (!channel || !recipient) {
@@ -226,6 +330,9 @@ export class NotificationService implements EventNotifier {
         orderNumber: ctx.number,
         status: ctx.status,
         total: paiseToRupees(ctx.totalPaise),
+        ...(extra?.deliveryDateTime ? { deliveryDateTime: extra.deliveryDateTime } : {}),
+        ...(extra?.adminContactPhone ? { adminContactPhone: extra.adminContactPhone } : {}),
+        ...(extra?.reason ? { reason: extra.reason } : {}),
       },
       dedupeKey,
       maxAttempts: 5,
@@ -245,12 +352,47 @@ export class NotificationService implements EventNotifier {
       const messages = await this.store.claimPendingMessages(batchSize);
       for (const msg of messages) {
         try {
-          await this.sender.send({
-            channel: msg.channel,
-            recipient: msg.recipient,
-            template: msg.template,
-            payload: (msg.payload && typeof msg.payload === 'object' ? msg.payload : {}) as Record<string, unknown>,
-          });
+          const payloadObj = (
+            msg.payload && typeof msg.payload === 'object' ? msg.payload : {}
+          ) as Record<string, unknown>;
+
+          if (msg.channel === 'push') {
+            if (!this.pushDeps) {
+              await this.store.markMessageSent(msg.id);
+              sent++;
+              continue;
+            }
+            const tokens =
+              msg.recipient === 'staff:all'
+                ? await this.pushDeps.deviceStore.listActiveTokensForStaff()
+                : msg.recipient.startsWith('user:')
+                ? await this.pushDeps.deviceStore.listActiveTokensForUser(msg.recipient.slice(5))
+                : [];
+
+            if (tokens.length > 0) {
+              const data: Record<string, string> = {};
+              for (const [k, v] of Object.entries(payloadObj)) {
+                if (k !== 'title' && k !== 'body' && v !== undefined && v !== null) {
+                  data[k] = String(v);
+                }
+              }
+              const res = await this.pushDeps.pushSender.sendMulticast(tokens, {
+                title: String(payloadObj.title ?? 'Vardhman School Uniforms'),
+                body: String(payloadObj.body ?? 'You have a new update.'),
+                data,
+              });
+              if (res.invalidTokens.length > 0) {
+                await this.pushDeps.deviceStore.deactivateByTokens(res.invalidTokens);
+              }
+            }
+          } else {
+            await this.sender.send({
+              channel: msg.channel,
+              recipient: msg.recipient,
+              template: msg.template,
+              payload: payloadObj,
+            });
+          }
           await this.store.markMessageSent(msg.id);
           sent++;
         } catch (err) {

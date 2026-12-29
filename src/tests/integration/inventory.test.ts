@@ -17,15 +17,15 @@ function makeInventoryApp() {
   const secret = 'a'.repeat(40);
   const users: Record<'customer' | 'staff' | 'admin', User> = {
     customer: {
-      id: randomUUID(), name: 'Cust', phone: '+919876543210', email: null,
+      id: randomUUID(), name: 'Cust', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543210', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     staff: {
-      id: randomUUID(), name: 'Staff', phone: null, email: 'staff@v.test',
+      id: randomUUID(), name: 'Staff', username: null, googleSub: null, emailVerifiedAt: null, phone: null, email: 'staff@v.test',
       role: 'staff', passwordHash: 'h', active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     admin: {
-      id: randomUUID(), name: 'Admin', phone: null, email: 'admin@v.test',
+      id: randomUUID(), name: 'Admin', username: null, googleSub: null, emailVerifiedAt: null, phone: null, email: 'admin@v.test',
       role: 'admin', passwordHash: 'h', active: true, createdAt: new Date(), updatedAt: new Date(),
     },
   };

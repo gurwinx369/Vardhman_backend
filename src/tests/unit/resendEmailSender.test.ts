@@ -67,4 +67,43 @@ describe('ResendEmailSender', () => {
     await hybrid.send({ channel: 'sms', recipient: '+919876543210', template: 'order_placed', payload: {} });
     expect(smsFallback.send).toHaveBeenCalledOnce();
   });
+
+  it('formats order_accepted (IST time + phone) and escapes order_rejected reason', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'em_acc' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'em_rej' }), { status: 200 }));
+
+    const sender = new ResendEmailSender('re_test_key', 'onboarding@resend.dev', silentLogger);
+    await sender.sendOutboundOrderEmail({
+      channel: 'email',
+      recipient: 'buyer@test.com',
+      template: 'order_accepted',
+      payload: {
+        orderNumber: 'VU-77',
+        status: 'accepted',
+        deliveryDateTime: '2026-12-31T11:30:00.000Z',
+        adminContactPhone: '+919876500001',
+      },
+    });
+    const accBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { subject: string; text: string };
+    expect(accBody.subject).toContain('Order Accepted');
+    expect(accBody.text).toContain('IST');
+    expect(accBody.text).toContain('+919876500001');
+
+    await sender.sendOutboundOrderEmail({
+      channel: 'email',
+      recipient: 'buyer@test.com',
+      template: 'order_rejected',
+      payload: {
+        orderNumber: 'VU-78',
+        status: 'rejected',
+        reason: 'No stock <b>today</b>',
+      },
+    });
+    const rejBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body)) as { subject: string; html: string };
+    expect(rejBody.subject).toContain('Order Rejected');
+    expect(rejBody.html).toContain('&lt;b&gt;today&lt;/b&gt;');
+    expect(rejBody.html).not.toContain('<b>today</b>');
+  });
 });

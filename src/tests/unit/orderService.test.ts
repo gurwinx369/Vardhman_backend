@@ -130,12 +130,15 @@ function createHarness() {
     freeDeliveryAbove: 100000, // ₹1000
     exchangeDays: 7,
     dailyRevenueTarget: 0,
+    shopContactPhone: '+919876500001',
     updatedAt: new Date(),
   };
 
   const orders: OrderWithDetails[] = [];
   let seq = 1001;
   const transitionCalls: UpdateOrderStatusTransactionInput[] = [];
+  const releasedItems: Array<{ variantId: string; qty: number }> = [];
+  const manualRefundOrderIds: string[] = [];
 
   const store: OrderStore = {
     getPricedVariants: vi.fn(async (ids: string[]) => variants.filter((v) => ids.includes(v.id))),
@@ -143,6 +146,7 @@ function createHarness() {
     findUserAddress: vi.fn(async (uid: string, aid: string) =>
       addressA.userId === uid && addressA.id === aid ? addressA : null
     ),
+    findActorPhone: vi.fn(async () => '+919876500099'),
     findByIdempotencyKey: vi.fn(async (uid: string, key: string) =>
       orders.find((o) => o.userId === uid && o.idempotencyKey === key) ?? null
     ),
@@ -166,6 +170,12 @@ function createHarness() {
         trackingNumber: null,
         eta: null,
         cancelReason: null,
+        deliveryDateTime: null,
+        adminContactPhone: null,
+        acceptedAt: null,
+        acceptedById: null,
+        rejectedAt: null,
+        rejectedById: null,
         idempotencyKey: input.idempotencyKey,
         createdAt: now,
         updatedAt: now,
@@ -235,6 +245,51 @@ function createHarness() {
       });
       return o;
     }),
+    acceptOrderAtomic: vi.fn(async (input) => {
+      const o = orders.find((x) => x.id === input.orderId)!;
+      if (o.status !== 'placed') {
+        throw new AppError(409, 'INVALID_STATUS_TRANSITION', 'Already decided');
+      }
+      o.status = 'accepted';
+      o.deliveryDateTime = input.deliveryDateTime;
+      o.adminContactPhone = input.adminContactPhone;
+      o.acceptedAt = new Date();
+      o.acceptedById = input.actorId;
+      o.events.push({
+        id: randomUUID(),
+        orderId: o.id,
+        status: 'accepted',
+        note: input.note ?? 'Order accepted',
+        actorId: input.actorId,
+        createdAt: new Date(),
+      });
+      return o;
+    }),
+    rejectOrderAtomic: vi.fn(async (input) => {
+      const o = orders.find((x) => x.id === input.orderId)!;
+      if (o.status !== 'placed') {
+        throw new AppError(409, 'INVALID_STATUS_TRANSITION', 'Already decided');
+      }
+      o.status = 'rejected';
+      o.cancelReason = input.reason;
+      o.rejectedAt = new Date();
+      o.rejectedById = input.actorId;
+      releasedItems.push(...input.items);
+      o.events.push({
+        id: randomUUID(),
+        orderId: o.id,
+        status: 'rejected',
+        note: input.reason,
+        actorId: input.actorId,
+        createdAt: new Date(),
+      });
+      return o;
+    }),
+    markPaymentNeedsManualRefund: vi.fn(async (oid: string) => {
+      manualRefundOrderIds.push(oid);
+      const o = orders.find((x) => x.id === oid);
+      if (o?.payment) o.payment.needsManualRefund = true;
+    }),
   };
 
   const couponValidator = {
@@ -266,6 +321,8 @@ function createHarness() {
     variantId2,
     orders,
     transitionCalls,
+    releasedItems,
+    manualRefundOrderIds,
     store,
     couponValidator,
     cartService,
@@ -362,15 +419,21 @@ describe('OrderService', () => {
       paymentMethod: 'cod',
     });
 
-    // Disallowed jumps from placed
+    // Disallowed jumps from placed (must go through accepted first)
     await expect(
       h.service.updateAdminOrderStatus(codOrder.id, h.adminId, { status: 'delivered' })
     ).rejects.toMatchObject({ statusCode: 409, code: 'INVALID_STATUS_TRANSITION' });
     await expect(
-      h.service.updateAdminOrderStatus(codOrder.id, h.adminId, { status: 'shipped' })
+      h.service.updateAdminOrderStatus(codOrder.id, h.adminId, { status: 'packed' })
     ).rejects.toMatchObject({ statusCode: 409, code: 'INVALID_STATUS_TRANSITION' });
 
-    // Valid forward path
+    // Valid forward path: placed -> accepted -> packed -> shipped -> out-for-delivery -> delivered
+    const accepted = await h.service.acceptOrder(codOrder.id, h.adminId, {
+      deliveryDateTime: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    });
+    expect(accepted.status).toBe('accepted');
+    expect(accepted.adminContactPhone).toBe('+919876500001');
+
     const packed = await h.service.updateAdminOrderStatus(codOrder.id, h.adminId, { status: 'packed' });
     expect(packed.status).toBe('packed');
 
@@ -411,6 +474,9 @@ describe('OrderService', () => {
       addressId: h.addressA.id,
       paymentMethod: 'upi',
     });
+    await h.service.acceptOrder(upiOrder.id, h.adminId, {
+      deliveryDateTime: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    });
     await h.service.updateAdminOrderStatus(upiOrder.id, h.adminId, { status: 'packed' });
     await h.service.updateAdminOrderStatus(upiOrder.id, h.adminId, { status: 'shipped' });
     await h.service.updateAdminOrderStatus(upiOrder.id, h.adminId, { status: 'out-for-delivery' });
@@ -439,6 +505,9 @@ describe('OrderService', () => {
       items: [{ variantId: h.variantId1, qty: 1 }],
       addressId: h.addressA.id,
       paymentMethod: 'cod',
+    });
+    await h.service.acceptOrder(cancelB.id, h.adminId, {
+      deliveryDateTime: new Date(Date.now() + 24 * 60 * 60 * 1000),
     });
     await h.service.updateAdminOrderStatus(cancelB.id, h.adminId, { status: 'packed' });
     const cancelledB = await h.service.updateAdminOrderStatus(cancelB.id, h.adminId, { status: 'cancelled' });
@@ -517,5 +586,200 @@ describe('OrderService', () => {
       items: [{ variantId: h.variantId1, qty: 2 }],
       merge: true,
     });
+  });
+
+  it('notifies immediately on COD creation and defers notification for unpaid online orders', async () => {
+    const h = createHarness();
+    const notifier = {
+      notifyNewOrder: vi.fn(async () => undefined),
+      notifyOrderStatusChanged: vi.fn(async () => undefined),
+    };
+    const svc = new OrderService(h.store, h.couponValidator, h.cartService, undefined, notifier);
+
+    const cod = await svc.createOrder(h.userA, 'idem-cod-alert-01', {
+      items: [{ variantId: h.variantId1, qty: 1 }],
+      addressId: h.addressA.id,
+      paymentMethod: 'cod',
+    });
+    expect(notifier.notifyNewOrder).toHaveBeenCalledTimes(1);
+    expect(notifier.notifyNewOrder).toHaveBeenCalledWith(cod.order.id);
+
+    notifier.notifyNewOrder.mockClear();
+
+    await svc.createOrder(h.userA, 'idem-upi-alert-01', {
+      items: [{ variantId: h.variantId1, qty: 1 }],
+      addressId: h.addressA.id,
+      paymentMethod: 'upi',
+    });
+    expect(notifier.notifyNewOrder).not.toHaveBeenCalled();
+
+    await svc.createOrder(h.userA, 'idem-card-alert-01', {
+      items: [{ variantId: h.variantId1, qty: 1 }],
+      addressId: h.addressA.id,
+      paymentMethod: 'card',
+    });
+    expect(notifier.notifyNewOrder).not.toHaveBeenCalled();
+  });
+
+  it('enforces pincode serviceability on quote and createOrder when checker is configured', async () => {
+    const h = createHarness();
+    const checker = {
+      isServiceable: vi.fn(async (p: string) => p.startsWith('151')),
+      assertServiceable: vi.fn(async (p: string) => {
+        if (!p.startsWith('151')) {
+          throw new AppError(422, 'PINCODE_NOT_SERVICEABLE', 'Bathinda district only');
+        }
+      }),
+    };
+    const svc = new OrderService(
+      h.store,
+      h.couponValidator,
+      h.cartService,
+      undefined,
+      undefined,
+      undefined,
+      checker
+    );
+
+    const qBad = await svc.quote(h.userA, {
+      items: [{ variantId: h.variantId1, qty: 1 }],
+      pincode: '110001',
+    });
+    expect(qBad.serviceable).toBe(false);
+
+    const qGood = await svc.quote(h.userA, {
+      items: [{ variantId: h.variantId1, qty: 1 }],
+      pincode: '151001',
+    });
+    expect(qGood.serviceable).toBe(true);
+
+    // addressA in harness has pincode 302001 (non-Bathinda) -> rejected at order creation
+    await expect(
+      svc.createOrder(h.userA, 'idem-pin-blocked-01', {
+        items: [{ variantId: h.variantId1, qty: 1 }],
+        addressId: h.addressA.id,
+        paymentMethod: 'cod',
+      })
+    ).rejects.toMatchObject({ statusCode: 422, code: 'PINCODE_NOT_SERVICEABLE' });
+  });
+
+  it('handles Phase 3 accept fallback phone, reject stock release, auto-refund & fallback, and race condition', async () => {
+    const h = createHarness();
+    h.setSettings({ shopContactPhone: null });
+    const notifier = {
+      notifyNewOrder: vi.fn(async () => undefined),
+      notifyOrderStatusChanged: vi.fn(async () => undefined),
+    };
+    const auditLogger = { log: vi.fn(async () => undefined) };
+    const refundProcessor = {
+      issueRefund: vi.fn(async () => ({
+        id: randomUUID(),
+        orderId: 'x',
+        amount: 450,
+        status: 'processed' as const,
+        paymentStatus: 'refunded' as const,
+        gatewayRefundId: 'rfnd_123',
+        processedAt: new Date().toISOString(),
+      })),
+    };
+    const svc = new OrderService(
+      h.store,
+      h.couponValidator,
+      h.cartService,
+      undefined,
+      notifier,
+      auditLogger,
+      undefined,
+      refundProcessor,
+      true
+    );
+
+    // 1. Accept falls back to actor phone when shopContactPhone is unset
+    const { order: o1 } = await svc.createOrder(h.userA, 'idem-p3-acc-1', {
+      items: [{ variantId: h.variantId1, qty: 1 }],
+      addressId: h.addressA.id,
+      paymentMethod: 'cod',
+    });
+    const futureDt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
+    const acc = await svc.acceptOrder(o1.id, h.adminId, { deliveryDateTime: futureDt });
+    expect(acc.status).toBe('accepted');
+    expect(acc.adminContactPhone).toBe('+919876500099');
+    expect(notifier.notifyOrderStatusChanged).toHaveBeenCalledWith(
+      o1.id,
+      'accepted',
+      [],
+      expect.objectContaining({ adminContactPhone: '+919876500099' })
+    );
+    expect(auditLogger.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'ORDER_ACCEPTED' }));
+
+    // Cannot reject already-accepted order
+    await expect(
+      svc.rejectOrder(o1.id, h.adminId, { reason: 'Too late now' })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'INVALID_STATUS_TRANSITION' });
+
+    // 2. Paid online reject triggers auto-refund once & releases stock
+    const { order: o2 } = await svc.createOrder(h.userA, 'idem-p3-rej-1', {
+      items: [{ variantId: h.variantId1, qty: 2 }],
+      addressId: h.addressA.id,
+      paymentMethod: 'upi',
+    });
+    const rawO2 = h.orders.find((o) => o.id === o2.id)!;
+    rawO2.payment = {
+      id: randomUUID(), orderId: o2.id, provider: 'razorpay', gatewayOrderId: 'ord_1',
+      gatewayPaymentId: 'pay_1', amount: 95000, currency: 'INR', status: 'paid', method: 'upi',
+      errorCode: null, errorDescription: null, refundedAmount: 0, needsManualRefund: false,
+      capturedAt: new Date(), failedAt: null, expiredAt: null, createdAt: new Date(), updatedAt: new Date(),
+    };
+    const rej2 = await svc.rejectOrder(o2.id, h.adminId, { reason: 'Size out of stock' });
+    expect(rej2.status).toBe('rejected');
+    expect(refundProcessor.issueRefund).toHaveBeenCalledOnce();
+    expect(h.releasedItems).toContainEqual({ variantId: h.variantId1, qty: 2 });
+    expect(notifier.notifyOrderStatusChanged).toHaveBeenCalledWith(
+      o2.id,
+      'rejected',
+      [],
+      { reason: 'Size out of stock' }
+    );
+
+    // 3. Gateway refund failure falls back to needsManualRefund=true without rolling back rejection
+    refundProcessor.issueRefund.mockRejectedValueOnce(new Error('Razorpay down'));
+    const { order: o3 } = await svc.createOrder(h.userA, 'idem-p3-rej-2', {
+      items: [{ variantId: h.variantId2, qty: 1 }],
+      addressId: h.addressA.id,
+      paymentMethod: 'card',
+    });
+    const rawO3 = h.orders.find((o) => o.id === o3.id)!;
+    rawO3.payment = {
+      id: randomUUID(), orderId: o3.id, provider: 'razorpay', gatewayOrderId: 'ord_2',
+      gatewayPaymentId: 'pay_2', amount: 75000, currency: 'INR', status: 'paid', method: 'card',
+      errorCode: null, errorDescription: null, refundedAmount: 0, needsManualRefund: false,
+      capturedAt: new Date(), failedAt: null, expiredAt: null, createdAt: new Date(), updatedAt: new Date(),
+    };
+    const rej3 = await svc.rejectOrder(o3.id, h.adminId, { reason: 'Damaged batch' });
+    expect(rej3.status).toBe('rejected');
+    expect(rej3.needsManualRefund).toBe(true);
+    expect(h.manualRefundOrderIds).toContain(o3.id);
+
+    // 4. AUTO_REFUND_ON_REJECT=false skips gateway and flags manual review immediately
+    refundProcessor.issueRefund.mockClear();
+    const svcManual = new OrderService(
+      h.store, h.couponValidator, h.cartService, undefined, notifier, auditLogger, undefined, refundProcessor, false
+    );
+    const { order: o4 } = await svcManual.createOrder(h.userA, 'idem-p3-rej-3', {
+      items: [{ variantId: h.variantId2, qty: 1 }],
+      addressId: h.addressA.id,
+      paymentMethod: 'upi',
+    });
+    const rawO4 = h.orders.find((o) => o.id === o4.id)!;
+    rawO4.payment = {
+      id: randomUUID(), orderId: o4.id, provider: 'razorpay', gatewayOrderId: 'ord_3',
+      gatewayPaymentId: 'pay_3', amount: 75000, currency: 'INR', status: 'paid', method: 'upi',
+      errorCode: null, errorDescription: null, refundedAmount: 0, needsManualRefund: false,
+      capturedAt: new Date(), failedAt: null, expiredAt: null, createdAt: new Date(), updatedAt: new Date(),
+    };
+    const rej4 = await svcManual.rejectOrder(o4.id, h.adminId, { reason: 'Manual review test' });
+    expect(rej4.status).toBe('rejected');
+    expect(rej4.needsManualRefund).toBe(true);
+    expect(refundProcessor.issueRefund).not.toHaveBeenCalled();
   });
 });

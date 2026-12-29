@@ -52,6 +52,7 @@ export interface PublicSettingsDto {
 
 export interface AdminSettingsDto extends PublicSettingsDto {
   dailyRevenueTarget: number;
+  shopContactPhone: string | null;
 }
 
 export interface CouponValidationResult {
@@ -106,6 +107,7 @@ function toAdminSettingsDto(s: Setting): AdminSettingsDto {
   return {
     ...toPublicSettingsDto(s),
     dailyRevenueTarget: paiseToRupees(s.dailyRevenueTarget),
+    shopContactPhone: s.shopContactPhone ?? null,
   };
 }
 
@@ -341,6 +343,7 @@ export class ContentService {
       freeDeliveryAbove?: number | null;
       exchangeDays?: number;
       dailyRevenueTarget?: number;
+      shopContactPhone?: string | null;
     } = {};
     if (input.deliveryFee !== undefined) data.deliveryFee = rupeesToPaise(input.deliveryFee);
     if (input.freeDeliveryAbove !== undefined) {
@@ -350,6 +353,9 @@ export class ContentService {
     if (input.exchangeDays !== undefined) data.exchangeDays = input.exchangeDays;
     if (input.dailyRevenueTarget !== undefined) {
       data.dailyRevenueTarget = rupeesToPaise(input.dailyRevenueTarget);
+    }
+    if (input.shopContactPhone !== undefined) {
+      data.shopContactPhone = input.shopContactPhone;
     }
 
     const updated = await this.contentStore.updateSettings(data);

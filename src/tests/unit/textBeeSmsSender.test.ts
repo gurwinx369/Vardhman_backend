@@ -38,4 +38,33 @@ describe('TextBeeSmsSender', () => {
       sender.send({ channel: 'sms', recipient: '+918427259256', template: 'order_placed', payload: { orderNumber: 'VU-1', total: 500 } })
     ).rejects.toThrow('No active device found');
   });
+
+  it('formats order_accepted and order_rejected SMS templates with IST delivery time and reason', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: { success: true } }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: { success: true } }), { status: 200 }));
+
+    const sender = new TextBeeSmsSender('tb_key_1', silentLogger);
+    await sender.send({
+      channel: 'sms',
+      recipient: '+918427259256',
+      template: 'order_accepted',
+      payload: { orderNumber: 'VU-9', deliveryDateTime: '2026-12-31T11:30:00.000Z', adminContactPhone: '+919876500001' },
+    });
+    const accBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { message: string };
+    expect(accBody.message).toContain('accepted');
+    expect(accBody.message).toContain('IST');
+    expect(accBody.message).toContain('+919876500001');
+
+    await sender.send({
+      channel: 'sms',
+      recipient: '+918427259256',
+      template: 'order_rejected',
+      payload: { orderNumber: 'VU-10', reason: 'Size unavailable' },
+    });
+    const rejBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body)) as { message: string };
+    expect(rejBody.message).toContain('rejected');
+    expect(rejBody.message).toContain('Size unavailable');
+  });
 });

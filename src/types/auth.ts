@@ -3,6 +3,7 @@ export type UserRole = 'customer' | 'staff' | 'admin';
 export interface AuthUserSummary {
   id: string;
   name: string;
+  username?: string | null;
   initials: string;
   role: UserRole;
   email?: string | null;

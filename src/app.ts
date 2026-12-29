@@ -80,7 +80,14 @@ export function createApp(config: UnifiedConfig, deps: RouteDependencies): Expre
   app.use(csrfMiddleware);
 
   // Mount /api/v1 routes
-  app.use('/api/v1', createApiRouter({ ...deps, isTest: config.isTest }));
+  app.use(
+    '/api/v1',
+    createApiRouter({
+      ...deps,
+      isTest: config.isTest,
+      enablePhoneOtp: deps.enablePhoneOtp ?? config.auth.enablePhoneOtp,
+    })
+  );
 
   // 404 & centralized error handler
   app.use(notFoundMiddleware);

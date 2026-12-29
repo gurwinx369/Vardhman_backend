@@ -5,12 +5,14 @@ import { validateMiddleware } from '../middleware/validateMiddleware';
 import { createCheckoutRateLimiter } from '../middleware/rateLimitMiddleware';
 import { asyncErrorWrapper } from '../utils/asyncErrorWrapper';
 import {
+  acceptOrderSchema,
   adminOrderListQuerySchema,
   checkoutQuoteSchema,
   createOrderSchema,
   customerOrderListQuerySchema,
   orderIdParamSchema,
   recentOrdersQuerySchema,
+  rejectOrderSchema,
   updateOrderStatusSchema,
 } from '../validators/order.schema';
 
@@ -50,6 +52,13 @@ export function createCustomerOrderRoutes(
     authMiddleware,
     validateMiddleware({ params: orderIdParamSchema }),
     asyncErrorWrapper((req, res, next) => controller.getCustomerOrder(req, res, next))
+  );
+
+  router.get(
+    '/orders/:id/stream',
+    authMiddleware,
+    validateMiddleware({ params: orderIdParamSchema }),
+    asyncErrorWrapper((req, res, next) => controller.streamOrder(req, res, next))
   );
 
   router.post(
@@ -96,6 +105,20 @@ export function createAdminOrderRoutes(
     ...guard,
     validateMiddleware({ params: orderIdParamSchema, body: updateOrderStatusSchema }),
     asyncErrorWrapper((req, res, next) => controller.updateAdminOrderStatus(req, res, next))
+  );
+
+  router.post(
+    '/:id/accept',
+    ...guard,
+    validateMiddleware({ params: orderIdParamSchema, body: acceptOrderSchema }),
+    asyncErrorWrapper((req, res, next) => controller.acceptOrder(req, res, next))
+  );
+
+  router.post(
+    '/:id/reject',
+    ...guard,
+    validateMiddleware({ params: orderIdParamSchema, body: rejectOrderSchema }),
+    asyncErrorWrapper((req, res, next) => controller.rejectOrder(req, res, next))
   );
 
   return router;

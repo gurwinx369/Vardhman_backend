@@ -23,6 +23,7 @@ function createHarness(senderOverride?: NotificationMessageSender) {
   const outbox: OutboundMessage[] = [];
   const orderCtx = {
     id: randomUUID(),
+    userId: randomUUID(),
     number: 'VU-3001',
     totalPaise: 90_000,
     status: 'placed',
@@ -191,6 +192,10 @@ describe('NotificationService', () => {
     const listB = await h.service.listAdminNotifications(staffB, { page: 1, limit: 10 });
     expect(listA.items.find((x) => x.id === h.notifications[0].id)?.read).toBe(true);
     expect(listB.items.find((x) => x.id === h.notifications[0].id)?.read).toBe(false);
+    expect(listA.items[0].meta).toEqual({
+      orderId: h.orderCtx.id,
+      orderNumber: h.orderCtx.number,
+    });
 
     // Email fallback when phone is null
     h.orderCtx.id = randomUUID();
@@ -256,5 +261,47 @@ describe('NotificationService', () => {
     await expect(
       prodSender.send({ channel: 'sms', recipient: '+919876543210', template: 't', payload: {} })
     ).rejects.toThrow();
+  });
+
+  it('enqueues push without raw FCM tokens, resolves active tokens live, deactivates stale tokens, and retries transient push failures', async () => {
+    const h = createHarness();
+    const deviceStore = {
+      listActiveTokensForStaff: vi.fn(async () => ['tok_staff_ok', 'tok_staff_dead']),
+      listActiveTokensForUser: vi.fn(async () => ['tok_cust_web']),
+      deactivateByTokens: vi.fn(async () => undefined),
+    };
+    const pushSender = {
+      sendMulticast: vi
+        .fn()
+        .mockResolvedValueOnce({ sent: 1, invalidTokens: ['tok_staff_dead'] })
+        .mockResolvedValueOnce({ sent: 1, invalidTokens: [] })
+        .mockRejectedValueOnce(new Error('FCM 503')),
+    };
+
+    const svc = new NotificationService(h.store, h.sender, silentLogger, { deviceStore, pushSender });
+
+    await svc.notifyNewOrder(h.orderCtx.id);
+    const staffPushMsg = h.outbox.find((m) => m.channel === 'push' && m.recipient === 'staff:all');
+    expect(staffPushMsg).toBeDefined();
+    expect(JSON.stringify(staffPushMsg)).not.toContain('tok_staff_ok');
+
+    await svc.notifyOrderStatusChanged(h.orderCtx.id, 'accepted', [], {
+      deliveryDateTime: '2026-12-31T11:30:00.000Z',
+      adminContactPhone: '+919876500001',
+    });
+    const custPushMsg = h.outbox.find((m) => m.channel === 'push' && m.recipient === `user:${h.orderCtx.userId}`);
+    expect(custPushMsg).toBeDefined();
+
+    // Process batch: staff push deactivates stale token, customer push succeeds
+    const r1 = await svc.processOutboxBatch(20);
+    expect(r1.sent).toBeGreaterThanOrEqual(3);
+    expect(deviceStore.deactivateByTokens).toHaveBeenCalledWith(['tok_staff_dead']);
+
+    // Transient FCM failure causes retry status 'failed'
+    await svc.notifyOrderStatusChanged(h.orderCtx.id, 'shipped');
+    const r2 = await svc.processOutboxBatch(20);
+    expect(r2.failed).toBe(1);
+    const shippedPush = h.outbox.find((m) => m.dedupeKey?.includes('shipped:push'));
+    expect(shippedPush?.status).toBe('failed');
   });
 });

@@ -38,6 +38,7 @@ export interface EnqueueMessageInput {
 
 export interface OrderNotificationContext {
   id: string;
+  userId: string;
   number: string;
   totalPaise: number;
   status: string;
@@ -292,6 +293,7 @@ export class NotificationRepository implements NotificationStore {
     if (!order) return null;
     return {
       id: order.id,
+      userId: order.userId,
       number: order.number,
       totalPaise: order.total,
       status: order.status === 'out_for_delivery' ? 'out-for-delivery' : order.status,

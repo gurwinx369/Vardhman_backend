@@ -18,6 +18,9 @@ function makeUploadsApp() {
     customer: {
       id: randomUUID(),
       name: 'Customer One',
+      username: null,
+      googleSub: null,
+      emailVerifiedAt: null,
       phone: '+919876543210',
       email: null,
       role: 'customer',
@@ -29,6 +32,9 @@ function makeUploadsApp() {
     staff: {
       id: randomUUID(),
       name: 'Staff One',
+      username: null,
+      googleSub: null,
+      emailVerifiedAt: null,
       phone: null,
       email: 'staff@vardhman.test',
       role: 'staff',
@@ -40,6 +46,9 @@ function makeUploadsApp() {
     admin: {
       id: randomUUID(),
       name: 'Admin One',
+      username: null,
+      googleSub: null,
+      emailVerifiedAt: null,
       phone: null,
       email: 'admin@vardhman.test',
       role: 'admin',

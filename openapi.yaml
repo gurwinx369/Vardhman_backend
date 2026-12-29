@@ -159,6 +159,9 @@ components:
             - OUT_OF_STOCK
             - INVALID_STATUS_TRANSITION
             - COUPON_INVALID
+            - PINCODE_NOT_SERVICEABLE
+            - CONFLICT
+            - SERVICE_UNAVAILABLE
             - RATE_LIMITED
             - INTERNAL_ERROR
         message:
@@ -183,11 +186,11 @@ components:
 
     OrderStatusCustomer:
       type: string
-      enum: [placed, packed, shipped, out-for-delivery, delivered, cancelled]
+      enum: [placed, accepted, packed, shipped, out-for-delivery, delivered, cancelled, rejected]
 
     OrderStatusAdmin:
       type: string
-      enum: [new, packed, shipped, out-for-delivery, delivered, cancelled]
+      enum: [new, accepted, packed, shipped, out-for-delivery, delivered, cancelled, rejected]
 
     PaymentMethod:
       type: string
@@ -206,6 +209,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
+        username: { type: [string, 'null'] }
         initials: { type: string }
         role: { $ref: '#/components/schemas/UserRole' }
         email: { type: [string, 'null'] }
@@ -236,6 +240,11 @@ components:
         trackingNumber: { type: [string, 'null'] }
         eta: { type: [string, 'null'] }
         cancelReason: { type: [string, 'null'] }
+        deliveryDateTime: { type: [string, 'null'], format: date-time }
+        adminContactPhone: { type: [string, 'null'] }
+        acceptedAt: { type: [string, 'null'], format: date-time }
+        rejectedAt: { type: [string, 'null'], format: date-time }
+        needsManualRefund: { type: boolean }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
         items:
@@ -333,16 +342,16 @@ paths:
   /auth/login:
     post:
       tags: [Auth]
-      summary: Staff / admin email + password login
+      summary: Staff / admin username + password login (strictly username-only; email login rejected with 400)
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [email, password]
+              required: [username, password]
               properties:
-                email: { type: string, format: email }
+                username: { type: string, pattern: '^[a-z0-9._-]{3,32}$' }
                 password: { type: string }
       responses:
         '200':
@@ -357,6 +366,69 @@ paths:
                   user: { $ref: '#/components/schemas/AuthUser' }
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Customer email + password registration (role forced to customer server-side)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: { type: string, minLength: 2, maxLength: 100 }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 10, maxLength: 200 }
+                phone: { type: string, description: 'Optional 10-digit Indian mobile number' }
+      responses:
+        '201':
+          description: Registered customer session (web httpOnly cookies + csrfToken, or bearer tokens)
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { description: Email or phone already registered (`CONFLICT`) }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/customer/login:
+    post:
+      tags: [Auth]
+      summary: Customer email + password login (generic 401 for staff/admin/Google-only/disabled)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200': { description: Authenticated customer session }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/google:
+    post:
+      tags: [Auth]
+      summary: Customer Google Sign-In via server-verified ID token (blocks staff/admin emails with 403; fails closed with 503 if GOOGLE_CLIENT_ID unset)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idToken]
+              properties:
+                idToken: { type: string, minLength: 20, maxLength: 4096 }
+      responses:
+        '200': { description: Authenticated customer session }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { description: Email belongs to a staff or admin account (`FORBIDDEN`) }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { description: Google sign-in not configured (`SERVICE_UNAVAILABLE`) }
 
   /auth/refresh:
     post:
@@ -703,7 +775,7 @@ paths:
         - $ref: '#/components/parameters/LimitQuery'
       responses:
         '200':
-          description: Array of admin products
+          description: Array of admin products (includes `inSet` boolean and `sizes[].color` per variant)
           headers:
             X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
     post:
@@ -726,7 +798,7 @@ paths:
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters: [{ $ref: '#/components/parameters/IdParam' }]
       responses:
-        '200': { description: Admin product object }
+        '200': { description: Admin product object (includes `inSet` boolean and `sizes[].color` per variant) }
         '404': { $ref: '#/components/responses/NotFound' }
     patch:
       tags: [Catalog]
@@ -816,7 +888,7 @@ paths:
         '200': { description: Array of addresses }
     post:
       tags: [User]
-      summary: Add saved address
+      summary: Add saved address (enforces Bathinda district pincode allowlist)
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       requestBody:
         required: true
@@ -825,11 +897,12 @@ paths:
             schema: { type: object }
       responses:
         '201': { description: Created address }
+        '422': { description: Pincode outside serviceable Bathinda district allowlist (`PINCODE_NOT_SERVICEABLE`) }
 
   /user/addresses/{id}:
     put:
       tags: [User]
-      summary: Replace own address
+      summary: Replace own address (enforces Bathinda district pincode allowlist)
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters: [{ $ref: '#/components/parameters/IdParam' }]
       requestBody:
@@ -840,6 +913,7 @@ paths:
       responses:
         '200': { description: Updated address }
         '404': { $ref: '#/components/responses/NotFound' }
+        '422': { description: Pincode outside serviceable Bathinda district allowlist (`PINCODE_NOT_SERVICEABLE`) }
     delete:
       tags: [User]
       summary: Delete own address
@@ -1080,14 +1154,15 @@ paths:
                   minItems: 1
                   items: { $ref: '#/components/schemas/OrderItemInput' }
                 couponCode: { type: string }
+                pincode: { type: string, pattern: '^[1-9][0-9]{5}$', description: 'Optional; when provided, response includes serviceable boolean' }
       responses:
-        '200': { description: Quote }
+        '200': { description: Quote (includes optional serviceable boolean when pincode supplied) }
         '422': { description: Invalid coupon (`COUPON_INVALID`) }
 
   /orders:
     post:
       tags: [Orders]
-      summary: Create order (server-priced, stock reserved, idempotent)
+      summary: Create order (server-priced, stock reserved, idempotent; notifies staff/customer immediately for COD only — online orders notify after payment confirmation)
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters: [{ $ref: '#/components/parameters/IdempotencyKeyHeader' }]
       requestBody:
@@ -1119,7 +1194,7 @@ paths:
         '400': { $ref: '#/components/responses/ValidationError' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '422': { description: Invalid coupon (`COUPON_INVALID`) }
+        '422': { description: Invalid coupon (`COUPON_INVALID`) or non-serviceable pincode (`PINCODE_NOT_SERVICEABLE`) }
     get:
       tags: [Orders]
       summary: List authenticated customer's orders
@@ -1231,11 +1306,64 @@ paths:
         '200': { description: Updated order }
         '409': { $ref: '#/components/responses/Conflict' }
 
+  /admin/orders/{id}/accept:
+    post:
+      tags: [Orders]
+      summary: Accept a placed order with future delivery date/time (staff/admin; snapshots shopContactPhone or actor phone, audited & notifies customer)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deliveryDateTime]
+              properties:
+                deliveryDateTime: { type: string, format: date-time, description: 'Must be in the future and within 60 days' }
+                note: { type: string, maxLength: 300 }
+      responses:
+        '200':
+          description: Accepted order
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderDto' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /admin/orders/{id}/reject:
+    post:
+      tags: [Orders]
+      summary: Reject a placed order with mandatory reason (staff/admin; releases reserved stock, auto-refunds paid online orders if AUTO_REFUND_ON_REJECT=true with safe fallback to needsManualRefund=true, audited & notifies customer)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 3, maxLength: 300 }
+      responses:
+        '200':
+          description: Rejected order
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderDto' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
   # --- Module 10: Payments ---
   /payments/verify:
     post:
       tags: [Payments]
-      summary: Verify Razorpay checkout signature and confirm payment
+      summary: Verify Razorpay checkout signature, confirm payment, and trigger deduplicated new-order alert on first capture/restore
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       requestBody:
         required: true
@@ -1257,7 +1385,7 @@ paths:
   /payments/webhook:
     post:
       tags: [Payments]
-      summary: Idempotent Razorpay webhook (raw body HMAC-SHA256; no JWT/CSRF)
+      summary: Idempotent Razorpay webhook (raw body HMAC-SHA256; no JWT/CSRF; triggers deduplicated new-order alert on first capture/restore)
       security: [{ razorpayWebhookSignature: [] }]
       parameters:
         - name: X-Razorpay-Event-Id
@@ -1329,7 +1457,7 @@ paths:
   /orders/{id}/invoice:
     get:
       tags: [AfterSale]
-      summary: Download PDF invoice generated via pdfkit from immutable order snapshots
+      summary: Download PDF invoice generated via pdfkit from immutable order snapshots (owning customer or staff/admin)
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters: [{ $ref: '#/components/parameters/IdParam' }]
       responses:
@@ -1411,7 +1539,7 @@ paths:
         - $ref: '#/components/parameters/LimitQuery'
       responses:
         '200':
-          description: Array of notification items
+          description: Array of notification items (includes additive `meta` object, e.g. `{ orderId, orderNumber }` for `NEW_ORDER`, or `null`)
           headers:
             X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
 
@@ -1481,7 +1609,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
     post:
       tags: [Staff]
-      summary: Invite/create staff or admin account (**admin only**; audited)
+      summary: Create staff or admin account (**admin only**; username required, email optional, audited)
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       requestBody:
         required: true
@@ -1489,12 +1617,13 @@ paths:
           application/json:
             schema:
               type: object
-              required: [name, email]
+              required: [name, username]
               properties:
                 name: { type: string, minLength: 2, maxLength: 100 }
-                email: { type: string, format: email }
+                username: { type: string, pattern: '^[a-z0-9._-]{3,32}$' }
+                email: { type: [string, 'null'], format: email }
                 role: { type: string, enum: [staff, admin], default: staff }
-                password: { type: string, minLength: 10, description: 'Optional; if omitted, sends password-setup email link' }
+                password: { type: string, minLength: 10, description: 'Required when email is omitted; if omitted with email, sends password-setup email link' }
       responses:
         '201': { description: Created staff account }
         '400': { $ref: '#/components/responses/ValidationError' }
@@ -1520,4 +1649,176 @@ paths:
         '200': { description: Updated staff account }
         '400': { $ref: '#/components/responses/ValidationError' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/staff/{id}/reset-password:
+    post:
+      tags: [Staff]
+      summary: Admin resets staff/admin password and revokes all active sessions (**admin only**; audited without password)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [newPassword]
+              properties:
+                newPassword: { type: string, minLength: 10, maxLength: 128 }
+      responses:
+        '200':
+          description: Password reset and sessions revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reset: { type: boolean }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # --- Phase 1: Serviceable Pincodes (Bathinda District Allowlist) ---
+  /serviceable-pincodes:
+    get:
+      tags: [Pincodes]
+      summary: Public list of active serviceable pincodes (Bathinda district)
+      responses:
+        '200':
+          description: Array of active pincodes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    pincode: { type: string }
+                    area: { type: string }
+                    city: { type: string }
+
+  /admin/serviceable-pincodes:
+    get:
+      tags: [Pincodes]
+      summary: List serviceable pincodes for staff/admin
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+        - name: active
+          in: query
+          schema: { type: string, enum: ['true', 'false'] }
+        - name: query
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Array of serviceable pincode records
+          headers:
+            X-Total-Count: { $ref: '#/components/headers/X-Total-Count' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Pincodes]
+      summary: Add a serviceable pincode (**admin only**; audited)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pincode, area]
+              properties:
+                pincode: { type: string, pattern: '^[1-9][0-9]{5}$' }
+                area: { type: string, minLength: 2, maxLength: 120 }
+                city: { type: string, minLength: 2, maxLength: 80, default: Bathinda }
+                active: { type: boolean, default: true }
+      responses:
+        '201': { description: Created pincode }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: Pincode already exists (`CONFLICT`) }
+
+  /admin/serviceable-pincodes/{pincode}:
+    patch:
+      tags: [Pincodes]
+      summary: Update or toggle a serviceable pincode (**admin only**; audited)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: pincode
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[1-9][0-9]{5}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                area: { type: string, minLength: 2, maxLength: 120 }
+                city: { type: string, minLength: 2, maxLength: 80 }
+                active: { type: boolean }
+      responses:
+        '200': { description: Updated pincode }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # --- Phase 4: Push Tokens & Live Order SSE ---
+  /devices/push-token:
+    post:
+      tags: [Devices]
+      summary: Register or refresh FCM mobile/web push token for the authenticated user
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, platform]
+              properties:
+                token: { type: string, minLength: 16, maxLength: 4096 }
+                platform: { type: string, enum: [android, ios, web] }
+                deviceLabel: { type: string, maxLength: 80 }
+      responses:
+        '200':
+          description: Registered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  registered: { type: boolean }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+    delete:
+      tags: [Devices]
+      summary: Deactivate push token for the authenticated user (IDOR-safe)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string, minLength: 16, maxLength: 4096 }
+      responses:
+        '204': { description: Deactivated }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+
+  /orders/{id}/stream:
+    get:
+      tags: [Orders]
+      summary: Live Server-Sent Events (SSE) stream of order_updated events (owning customer or staff/admin; cookie or Bearer header — never query-string tokens)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses:
+        '200':
+          description: text/event-stream emitting connected, order_updated, and keepalive comments
+        '401': { $ref: '#/components/responses/Unauthenticated' }
         '404': { $ref: '#/components/responses/NotFound' }

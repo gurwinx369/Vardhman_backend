@@ -1,10 +1,14 @@
 import type { PrismaClient, User, UserRole } from '@prisma/client';
 
-export type StaffRecord = Pick<User, 'id' | 'name' | 'email' | 'role' | 'active' | 'createdAt' | 'updatedAt'>;
+export type StaffRecord = Pick<
+  User,
+  'id' | 'name' | 'username' | 'email' | 'role' | 'active' | 'createdAt' | 'updatedAt'
+>;
 
 const STAFF_SELECT = {
   id: true,
   name: true,
+  username: true,
   email: true,
   role: true,
   active: true,
@@ -15,10 +19,12 @@ const STAFF_SELECT = {
 export interface StaffStore {
   listStaff(skip: number, take: number): Promise<{ items: StaffRecord[]; total: number }>;
   findByEmail(email: string): Promise<Pick<User, 'id' | 'email'> | null>;
+  findByUsername(username: string): Promise<Pick<User, 'id' | 'username'> | null>;
   findStaffById(id: string): Promise<StaffRecord | null>;
   createStaff(input: {
     name: string;
-    email: string;
+    username: string;
+    email?: string | null;
     role: Extract<UserRole, 'staff' | 'admin'>;
     passwordHash: string;
     resetTokenHash?: string;
@@ -31,6 +37,7 @@ export interface StaffStore {
     active?: boolean;
     revokeSessions: boolean;
   }): Promise<StaffRecord>;
+  resetPasswordAndRevokeSessions(id: string, passwordHash: string): Promise<StaffRecord>;
 }
 
 export class StaffRepository implements StaffStore {
@@ -58,6 +65,13 @@ export class StaffRepository implements StaffStore {
     });
   }
 
+  findByUsername(username: string): Promise<Pick<User, 'id' | 'username'> | null> {
+    return this.prisma.user.findUnique({
+      where: { username },
+      select: { id: true, username: true },
+    });
+  }
+
   findStaffById(id: string): Promise<StaffRecord | null> {
     return this.prisma.user.findFirst({
       where: {
@@ -70,7 +84,8 @@ export class StaffRepository implements StaffStore {
 
   createStaff(input: {
     name: string;
-    email: string;
+    username: string;
+    email?: string | null;
     role: Extract<UserRole, 'staff' | 'admin'>;
     passwordHash: string;
     resetTokenHash?: string;
@@ -80,7 +95,8 @@ export class StaffRepository implements StaffStore {
       const user = await tx.user.create({
         data: {
           name: input.name,
-          email: input.email,
+          username: input.username,
+          email: input.email ?? null,
           role: input.role,
           passwordHash: input.passwordHash,
           active: true,
@@ -125,9 +141,32 @@ export class StaffRepository implements StaffStore {
           where: { userId: input.id, revokedAt: null },
           data: { revokedAt: new Date() },
         });
+        await tx.devicePushToken.updateMany({
+          where: { userId: input.id, active: true },
+          data: { active: false },
+        });
       }
 
       return updated;
     });
+  }
+
+  async resetPasswordAndRevokeSessions(id: string, passwordHash: string): Promise<StaffRecord> {
+    const [updated] = await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id },
+        data: { passwordHash },
+        select: STAFF_SELECT,
+      }),
+      this.prisma.session.updateMany({
+        where: { userId: id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      }),
+      this.prisma.devicePushToken.updateMany({
+        where: { userId: id, active: true },
+        data: { active: false },
+      }),
+    ]);
+    return updated;
   }
 }

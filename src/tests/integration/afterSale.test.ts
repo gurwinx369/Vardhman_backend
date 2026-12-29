@@ -21,19 +21,19 @@ function makeAfterSaleApp() {
   const secret = 'a'.repeat(40);
   const users: Record<'custA' | 'custB' | 'staff' | 'admin', User> = {
     custA: {
-      id: randomUUID(), name: 'Parent A', phone: '+919876543210', email: null,
+      id: randomUUID(), name: 'Parent A', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543210', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     custB: {
-      id: randomUUID(), name: 'Parent B', phone: '+919876543211', email: null,
+      id: randomUUID(), name: 'Parent B', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543211', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     staff: {
-      id: randomUUID(), name: 'Staff', phone: null, email: 'staff@v.test',
+      id: randomUUID(), name: 'Staff', username: null, googleSub: null, emailVerifiedAt: null, phone: null, email: 'staff@v.test',
       role: 'staff', passwordHash: 'h', active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     admin: {
-      id: randomUUID(), name: 'Admin', phone: null, email: 'admin@v.test',
+      id: randomUUID(), name: 'Admin', username: null, googleSub: null, emailVerifiedAt: null, phone: null, email: 'admin@v.test',
       role: 'admin', passwordHash: 'h', active: true, createdAt: new Date(), updatedAt: new Date(),
     },
   };
@@ -57,7 +57,7 @@ function makeAfterSaleApp() {
   ];
 
   const settings: Setting = {
-    id: 1, deliveryFee: 0, freeDeliveryAbove: null, exchangeDays: 7, dailyRevenueTarget: 0, updatedAt: new Date(),
+    id: 1, deliveryFee: 0, freeDeliveryAbove: null, exchangeDays: 7, dailyRevenueTarget: 0, shopContactPhone: null, updatedAt: new Date(),
   };
 
   const makeOrder = (status: 'placed' | 'delivered', num: string): OrderForAfterSale => {
@@ -73,6 +73,7 @@ function makeAfterSaleApp() {
       id, number: num, userId: users.custA.id, status, subtotal: 100_000, discount: 0, deliveryFee: 0, total: 100_000,
       paymentMethod: 'upi', paymentStatus: 'paid', addressSnapshot: { name: 'Parent A', city: 'Jaipur' },
       couponCode: null, courier: null, trackingNumber: null, eta: null, cancelReason: null,
+      deliveryDateTime: null, adminContactPhone: null, acceptedAt: null, acceptedById: null, rejectedAt: null, rejectedById: null,
       idempotencyKey: `idem-${num}`, createdAt: new Date(), updatedAt: new Date(), payment,
       events: status === 'delivered'
         ? [{ id: randomUUID(), orderId: id, status: 'delivered', note: null, actorId: users.admin.id, createdAt: new Date() }]

@@ -78,6 +78,12 @@ function makeOrderRecord(opts: {
     trackingNumber: null,
     eta: null,
     cancelReason: opts.status === 'cancelled' ? 'Payment timed out' : null,
+    deliveryDateTime: null,
+    adminContactPhone: null,
+    acceptedAt: null,
+    acceptedById: null,
+    rejectedAt: null,
+    rejectedById: null,
     idempotencyKey: `idem-${orderId.slice(0, 8)}`,
     createdAt,
     updatedAt: createdAt,
@@ -99,7 +105,10 @@ function makeOrderRecord(opts: {
   };
 }
 
-function createHarness(gatewayOverride?: PaymentGatewayProvider) {
+function createHarness(
+  gatewayOverride?: PaymentGatewayProvider,
+  notifierOverride?: { notifyNewOrder: (orderId: string) => Promise<void> }
+) {
   const orders: OrderWithPaymentAndItems[] = [];
   const webhookEvents = new Map<string, { id: string; status: string; errorMessage?: string }>();
   let lateOutOfStock = false;
@@ -243,9 +252,13 @@ function createHarness(gatewayOverride?: PaymentGatewayProvider) {
       webhookSecret: DEV_WEBHOOK_SECRET,
     });
 
-  const service = new PaymentService(store, gateway, silentLogger, {
-    timeoutMs: 15 * 60 * 1000,
-  });
+  const service = new PaymentService(
+    store,
+    gateway,
+    silentLogger,
+    { timeoutMs: 15 * 60 * 1000 },
+    notifierOverride
+  );
 
   return {
     orders,
@@ -557,5 +570,86 @@ describe('PaymentService', () => {
     release();
     await p1;
     expect(h.store.findExpiredUnpaidOrderIds).toHaveBeenCalledTimes(1);
+  });
+
+  it('notifies once on captured/late_restored, skips already_paid/late_out_of_stock, and never fails payment on notifier error', async () => {
+    const notifier = { notifyNewOrder: vi.fn(async () => undefined) };
+    const h = createHarness(undefined, notifier);
+
+    // 1. First verifyPayment -> captured -> notifies once
+    const onlineOrder = makeOrderRecord({ method: 'upi', gatewayOrderId: 'order_ntf_1' });
+    h.orders.push(onlineOrder);
+    const sig = computeCheckoutSignature('order_ntf_1', 'pay_ntf_1', DEV_KEY_SECRET);
+    await h.service.verifyPayment(onlineOrder.userId, {
+      orderId: onlineOrder.id,
+      razorpayOrderId: 'order_ntf_1',
+      razorpayPaymentId: 'pay_ntf_1',
+      razorpaySignature: sig,
+    });
+    expect(notifier.notifyNewOrder).toHaveBeenCalledTimes(1);
+    expect(notifier.notifyNewOrder).toHaveBeenCalledWith(onlineOrder.id);
+
+    // 2. Subsequent webhook for already_paid -> does NOT notify again
+    const rawDup = Buffer.from(
+      JSON.stringify({
+        event: 'payment.captured',
+        payload: { payment: { entity: { id: 'pay_ntf_1', order_id: 'order_ntf_1', amount: 95_000, currency: 'INR' } } },
+      })
+    );
+    await h.service.handleWebhook(rawDup, computeWebhookSignature(rawDup, DEV_WEBHOOK_SECRET), 'evt_ntf_dup');
+    expect(notifier.notifyNewOrder).toHaveBeenCalledTimes(1);
+
+    // 3. late_restored via webhook -> notifies once
+    const lateRestored = makeOrderRecord({
+      method: 'upi',
+      gatewayOrderId: 'order_ntf_late_ok',
+      status: 'cancelled',
+      expiredAt: new Date(Date.now() - 30 * 60 * 1000),
+    });
+    h.orders.push(lateRestored);
+    const rawLateOk = Buffer.from(
+      JSON.stringify({
+        event: 'order.paid',
+        payload: {
+          order: { entity: { id: 'order_ntf_late_ok', amount: 95_000, amount_paid: 95_000 } },
+          payment: { entity: { id: 'pay_ntf_late_ok', order_id: 'order_ntf_late_ok', amount: 95_000, currency: 'INR' } },
+        },
+      })
+    );
+    await h.service.handleWebhook(rawLateOk, computeWebhookSignature(rawLateOk, DEV_WEBHOOK_SECRET), 'evt_ntf_late_ok');
+    expect(notifier.notifyNewOrder).toHaveBeenCalledTimes(2);
+    expect(notifier.notifyNewOrder).toHaveBeenLastCalledWith(lateRestored.id);
+
+    // 4. late_out_of_stock -> does NOT notify as new fulfillable order
+    const soldOut = makeOrderRecord({
+      method: 'upi',
+      gatewayOrderId: 'order_ntf_sold_out',
+      status: 'cancelled',
+      expiredAt: new Date(Date.now() - 30 * 60 * 1000),
+    });
+    h.orders.push(soldOut);
+    h.setLateOutOfStock(true);
+    const rawSold = Buffer.from(
+      JSON.stringify({
+        event: 'payment.captured',
+        payload: { payment: { entity: { id: 'pay_ntf_sold', order_id: 'order_ntf_sold_out', amount: 95_000, currency: 'INR' } } },
+      })
+    );
+    await h.service.handleWebhook(rawSold, computeWebhookSignature(rawSold, DEV_WEBHOOK_SECRET), 'evt_ntf_sold');
+    expect(notifier.notifyNewOrder).toHaveBeenCalledTimes(2);
+
+    // 5. Notifier error never breaks confirmed payment
+    notifier.notifyNewOrder.mockRejectedValueOnce(new Error('Notification DB blip'));
+    h.setLateOutOfStock(false);
+    const resilientOrder = makeOrderRecord({ method: 'upi', gatewayOrderId: 'order_ntf_res' });
+    h.orders.push(resilientOrder);
+    const sigRes = computeCheckoutSignature('order_ntf_res', 'pay_ntf_res', DEV_KEY_SECRET);
+    const res = await h.service.verifyPayment(resilientOrder.userId, {
+      orderId: resilientOrder.id,
+      razorpayOrderId: 'order_ntf_res',
+      razorpayPaymentId: 'pay_ntf_res',
+      razorpaySignature: sigRes,
+    });
+    expect(res.paymentStatus).toBe('paid');
   });
 });

@@ -7,8 +7,26 @@ export interface AuthUserLookup {
 
 export interface AuthStore extends AuthUserLookup {
   findUserByEmail(email: string): Promise<User | null>;
+  findUserByUsername(username: string): Promise<User | null>;
   findUserByPhone(phone: string): Promise<User | null>;
+  findUserByGoogleSub(googleSub: string): Promise<User | null>;
   createCustomerUser(phone: string, name: string): Promise<User>;
+  createEmailCustomerUser(input: {
+    name: string;
+    email: string;
+    passwordHash: string;
+    phone?: string;
+  }): Promise<User>;
+  createGoogleCustomerUser(input: {
+    name: string;
+    email: string;
+    googleSub: string;
+  }): Promise<User>;
+  linkGoogleSub(
+    userId: string,
+    googleSub: string,
+    clearUnverifiedPassword: boolean
+  ): Promise<User>;
   getLatestOtp(phone: string): Promise<OtpCode | null>;
   createOtp(phone: string, codeHash: string, expiresAt: Date): Promise<OtpCode>;
   incrementOtpAttempts(id: string): Promise<OtpCode>;
@@ -43,8 +61,16 @@ export class AuthRepository implements AuthStore {
     return this.prisma.user.findUnique({ where: { email } });
   }
 
+  findUserByUsername(username: string): Promise<User | null> {
+    return this.prisma.user.findUnique({ where: { username } });
+  }
+
   findUserByPhone(phone: string): Promise<User | null> {
     return this.prisma.user.findUnique({ where: { phone } });
+  }
+
+  findUserByGoogleSub(googleSub: string): Promise<User | null> {
+    return this.prisma.user.findUnique({ where: { googleSub } });
   }
 
   createCustomerUser(phone: string, name: string): Promise<User> {
@@ -54,6 +80,57 @@ export class AuthRepository implements AuthStore {
         name,
         role: 'customer' satisfies UserRole,
         active: true,
+      },
+    });
+  }
+
+  createEmailCustomerUser(input: {
+    name: string;
+    email: string;
+    passwordHash: string;
+    phone?: string;
+  }): Promise<User> {
+    return this.prisma.user.create({
+      data: {
+        name: input.name,
+        email: input.email,
+        passwordHash: input.passwordHash,
+        ...(input.phone ? { phone: input.phone } : {}),
+        role: 'customer' satisfies UserRole,
+        active: true,
+      },
+    });
+  }
+
+  createGoogleCustomerUser(input: {
+    name: string;
+    email: string;
+    googleSub: string;
+  }): Promise<User> {
+    return this.prisma.user.create({
+      data: {
+        name: input.name,
+        email: input.email,
+        googleSub: input.googleSub,
+        emailVerifiedAt: new Date(),
+        role: 'customer' satisfies UserRole,
+        passwordHash: null,
+        active: true,
+      },
+    });
+  }
+
+  linkGoogleSub(
+    userId: string,
+    googleSub: string,
+    clearUnverifiedPassword: boolean
+  ): Promise<User> {
+    return this.prisma.user.update({
+      where: { id: userId },
+      data: {
+        googleSub,
+        emailVerifiedAt: new Date(),
+        ...(clearUnverifiedPassword ? { passwordHash: null } : {}),
       },
     });
   }

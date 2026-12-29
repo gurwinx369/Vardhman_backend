@@ -28,7 +28,7 @@ export class DashboardRepository implements DashboardStore {
     const agg = await this.prisma.order.aggregate({
       where: {
         createdAt: { gte: startInclusive, lt: endExclusive },
-        status: { not: 'cancelled' },
+        status: { notIn: ['cancelled', 'rejected'] },
         OR: [{ paymentStatus: 'paid' }, { paymentMethod: 'cod' }],
       },
       _count: { id: true },

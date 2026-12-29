@@ -29,8 +29,14 @@ export const otpVerifySchema = z.object({
   name: z.string().trim().min(2).max(100).optional(),
 });
 
+export const usernameSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(/^[a-z0-9._-]{3,32}$/, 'Username must be 3-32 characters (lowercase letters, numbers, ., _, -)');
+
 export const loginSchema = z.object({
-  email: z.string().trim().toLowerCase().pipe(z.email('Enter a valid email address')),
+  username: usernameSchema,
   password: z.string().min(1, 'Password is required').max(200),
 });
 
@@ -52,3 +58,26 @@ export const resetPasswordSchema = z.object({
     .min(10, 'Password must be at least 10 characters')
     .max(200),
 });
+
+export const registerCustomerSchema = z.object({
+  name: z.string().trim().min(2, 'Name must be at least 2 characters').max(100),
+  email: z.string().trim().toLowerCase().pipe(z.email('Enter a valid email address')),
+  password: z
+    .string()
+    .min(10, 'Password must be at least 10 characters')
+    .max(200),
+  phone: indianPhoneSchema.optional(),
+});
+
+export const customerLoginSchema = z.object({
+  email: z.string().trim().toLowerCase().pipe(z.email('Enter a valid email address')),
+  password: z.string().min(1, 'Password is required').max(200),
+});
+
+export const googleLoginSchema = z.object({
+  idToken: z.string().trim().min(20, 'Valid Google ID token is required').max(4096),
+});
+
+export type RegisterCustomerInput = z.infer<typeof registerCustomerSchema>;
+export type CustomerLoginInput = z.infer<typeof customerLoginSchema>;
+export type GoogleLoginInput = z.infer<typeof googleLoginSchema>;

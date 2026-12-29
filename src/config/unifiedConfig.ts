@@ -31,6 +31,11 @@ const envSchema = z.object({
   OTP_TTL_MIN: z.coerce.number().int().min(1).max(15).default(5),
   PASSWORD_RESET_TTL_MIN: z.coerce.number().int().min(5).max(120).default(30),
   WEB_APP_URL: z.string().trim().optional().default(''),
+  ENABLE_PHONE_OTP: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  GOOGLE_CLIENT_ID: z.string().trim().optional().default(''),
 
   // Module 3: S3-compatible object storage (optional in dev; required in prod when enabled)
   STORAGE_BUCKET: z.string().trim().optional().default(''),
@@ -50,6 +55,10 @@ const envSchema = z.object({
   RAZORPAY_WEBHOOK_SECRET: z.string().trim().optional().default(''),
   PAYMENT_TIMEOUT_MIN: z.coerce.number().int().min(1).max(1440).default(15),
   PAYMENT_TIMEOUT_INTERVAL_MS: z.coerce.number().int().min(10_000).max(600_000).default(60_000),
+  AUTO_REFUND_ON_REJECT: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
 
   // Module 11: Optional seller invoice metadata (leave GSTIN blank until client confirms)
   SELLER_NAME: z.string().trim().optional().default('Vardhman School Uniforms'),
@@ -62,6 +71,12 @@ const envSchema = z.object({
   EMAIL_API_KEY: z.string().trim().optional().default(''),
   EMAIL_FROM: z.string().trim().optional().default('Vardhman School Uniforms <onboarding@resend.dev>'),
   NOTIFICATION_WORKER_INTERVAL_MS: z.coerce.number().int().min(5_000).max(300_000).default(15_000),
+
+  // Phase 4: Firebase Cloud Messaging (optional; DevPushSender used when blank) & SSE heartbeat
+  FIREBASE_PROJECT_ID: z.string().trim().optional().default(''),
+  FIREBASE_CLIENT_EMAIL: z.string().trim().optional().default(''),
+  FIREBASE_PRIVATE_KEY: z.string().trim().optional().default(''),
+  ORDER_SSE_HEARTBEAT_MS: z.coerce.number().int().min(5_000).max(120_000).default(25_000),
 });
 
 export interface UnifiedConfig {
@@ -93,6 +108,8 @@ export interface UnifiedConfig {
     otpTtlSec: number;
     passwordResetTtlMs: number;
     webAppUrl: string;
+    enablePhoneOtp: boolean;
+    googleClientIds: string[];
   };
   storage: {
     bucket: string;
@@ -113,6 +130,7 @@ export interface UnifiedConfig {
     razorpayWebhookSecret: string;
     timeoutMs: number;
     timeoutIntervalMs: number;
+    autoRefundOnReject: boolean;
     isConfigured: boolean;
   };
   seller: {
@@ -127,6 +145,13 @@ export interface UnifiedConfig {
     emailFrom: string;
     workerIntervalMs: number;
     isConfigured: boolean;
+    firebaseProjectId: string;
+    firebaseClientEmail: string;
+    firebasePrivateKey: string;
+    pushConfigured: boolean;
+  };
+  sse: {
+    heartbeatMs: number;
   };
 }
 
@@ -189,6 +214,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): UnifiedConfig 
       otpTtlSec: data.OTP_TTL_MIN * 60,
       passwordResetTtlMs: data.PASSWORD_RESET_TTL_MIN * 60 * 1000,
       webAppUrl: (data.WEB_APP_URL || origins[0] || '').replace(/\/+$/, ''),
+      enablePhoneOtp: data.ENABLE_PHONE_OTP,
+      googleClientIds: data.GOOGLE_CLIENT_ID
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean),
     }),
     storage: Object.freeze({
       bucket: data.STORAGE_BUCKET,
@@ -214,6 +244,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): UnifiedConfig 
       razorpayWebhookSecret: data.RAZORPAY_WEBHOOK_SECRET,
       timeoutMs: data.PAYMENT_TIMEOUT_MIN * 60 * 1000,
       timeoutIntervalMs: data.PAYMENT_TIMEOUT_INTERVAL_MS,
+      autoRefundOnReject: data.AUTO_REFUND_ON_REJECT,
       isConfigured: Boolean(
         data.RAZORPAY_KEY_ID && data.RAZORPAY_KEY_SECRET && data.RAZORPAY_WEBHOOK_SECRET
       ),
@@ -230,6 +261,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): UnifiedConfig 
       emailFrom: data.EMAIL_FROM || 'Vardhman School Uniforms <onboarding@resend.dev>',
       workerIntervalMs: data.NOTIFICATION_WORKER_INTERVAL_MS,
       isConfigured: Boolean(data.SMS_API_KEY || data.EMAIL_API_KEY),
+      firebaseProjectId: data.FIREBASE_PROJECT_ID,
+      firebaseClientEmail: data.FIREBASE_CLIENT_EMAIL,
+      firebasePrivateKey: data.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n'),
+      pushConfigured: Boolean(
+        data.FIREBASE_PROJECT_ID && data.FIREBASE_CLIENT_EMAIL && data.FIREBASE_PRIVATE_KEY
+      ),
+    }),
+    sse: Object.freeze({
+      heartbeatMs: data.ORDER_SSE_HEARTBEAT_MS,
     }),
   });
 }

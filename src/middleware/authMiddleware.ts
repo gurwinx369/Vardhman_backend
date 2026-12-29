@@ -42,6 +42,7 @@ export function createAuthMiddleware(
         user: {
           id: user.id,
           name: user.name,
+          username: user.username ?? null,
           initials: getInitials(user.name),
           role: user.role,
           email: user.email,

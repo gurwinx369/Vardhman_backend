@@ -8,17 +8,24 @@ import { HealthService } from '../../services/healthService';
 import { HealthController } from '../../controllers/HealthController';
 import { AuthService } from '../../services/authService';
 import { AuthController } from '../../controllers/AuthController';
+import type { GoogleTokenVerifier } from '../../services/googleTokenVerifier';
 import { createAuthMiddleware } from '../../middleware/authMiddleware';
 import { requireRole } from '../../middleware/roleMiddleware';
 import type { AuthStore } from '../../repositories/AuthRepository';
 import { hashPassword } from '../../utils/crypto';
 
-async function makeAuthApp() {
+async function makeAuthApp(options?: {
+  enablePhoneOtp?: boolean;
+  googleVerifier?: GoogleTokenVerifier;
+}) {
   const users: User[] = [
     {
       id: randomUUID(),
       name: 'Sam Admin',
+      username: 'sam',
       email: 'sam@vardhman.test',
+      googleSub: null,
+      emailVerifiedAt: null,
       phone: null,
       role: 'admin',
       passwordHash: await hashPassword('AdminPass!123'),
@@ -35,13 +42,18 @@ async function makeAuthApp() {
   const store: AuthStore = {
     findActiveById: async (id) => users.find((u) => u.id === id) ?? null,
     findUserByEmail: async (email) => users.find((u) => u.email === email) ?? null,
+    findUserByUsername: async (username) => users.find((u) => u.username === username) ?? null,
     findUserByPhone: async (phone) => users.find((u) => u.phone === phone) ?? null,
+    findUserByGoogleSub: async (googleSub) => users.find((u) => u.googleSub === googleSub) ?? null,
     createCustomerUser: async (phone, name) => {
       const u: User = {
         id: randomUUID(),
         name,
+        username: null,
         phone,
         email: null,
+        googleSub: null,
+        emailVerifiedAt: null,
         role: 'customer',
         passwordHash: null,
         active: true,
@@ -49,6 +61,49 @@ async function makeAuthApp() {
         updatedAt: new Date(),
       };
       users.push(u);
+      return u;
+    },
+    createEmailCustomerUser: async (input) => {
+      const u: User = {
+        id: randomUUID(),
+        name: input.name,
+        username: null,
+        phone: input.phone ?? null,
+        email: input.email,
+        googleSub: null,
+        emailVerifiedAt: null,
+        role: 'customer',
+        passwordHash: input.passwordHash,
+        active: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      users.push(u);
+      return u;
+    },
+    createGoogleCustomerUser: async (input) => {
+      const u: User = {
+        id: randomUUID(),
+        name: input.name,
+        username: null,
+        phone: null,
+        email: input.email,
+        googleSub: input.googleSub,
+        emailVerifiedAt: new Date(),
+        role: 'customer',
+        passwordHash: null,
+        active: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      users.push(u);
+      return u;
+    },
+    linkGoogleSub: async (userId, googleSub, clearUnverifiedPassword) => {
+      const u = users.find((x) => x.id === userId)!;
+      u.googleSub = googleSub;
+      u.emailVerifiedAt = new Date();
+      if (clearUnverifiedPassword) u.passwordHash = null;
       return u;
     },
     getLatestOtp: async (phone) => otps.filter((o) => o.phone === phone).at(-1) ?? null,
@@ -110,13 +165,15 @@ async function makeAuthApp() {
     JWT_ACCESS_SECRET: 'a'.repeat(40),
     JWT_REFRESH_SECRET: 'b'.repeat(40),
     OTP_HASH_SECRET: 'c'.repeat(40),
+    ENABLE_PHONE_OTP: options?.enablePhoneOtp === false ? 'false' : 'true',
   });
 
   const authService = new AuthService(
     store,
     { sendOtp: async (_phone, code) => { lastOtp = code; } },
     { sendPasswordReset: async () => undefined },
-    config.auth
+    config.auth,
+    options?.googleVerifier
   );
   const authController = new AuthController(authService, {
     isProduction: false,
@@ -146,12 +203,12 @@ describe('Module 2 Auth HTTP integration', () => {
 
     const loginRes = await request(app)
       .post('/api/v1/auth/login')
-      .send({ email: 'sam@vardhman.test', password: 'AdminPass!123' });
+      .send({ username: 'sam', password: 'AdminPass!123' });
 
     expect(loginRes.status).toBe(200);
     expect(loginRes.body.token).toBeTruthy();
     expect(loginRes.body.refreshToken).toBeTruthy();
-    expect(loginRes.body.user).toMatchObject({ name: 'Sam Admin', initials: 'SA', role: 'admin' });
+    expect(loginRes.body.user).toMatchObject({ name: 'Sam Admin', username: 'sam', initials: 'SA', role: 'admin' });
     expect(JSON.stringify(loginRes.body)).not.toContain('passwordHash');
 
     const meRes = await request(app)
@@ -172,13 +229,22 @@ describe('Module 2 Auth HTTP integration', () => {
     expect(logoutRes.status).toBe(204);
   });
 
+  it('rejects legacy email-only login payload strictly with 400 VALIDATION_ERROR', async () => {
+    const { app } = await makeAuthApp();
+    const res = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'sam@vardhman.test', password: 'AdminPass!123' });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('VALIDATION_ERROR');
+  });
+
   it('enforces web httpOnly cookies and CSRF token on cookie mutations', async () => {
     const { app } = await makeAuthApp();
 
     const loginRes = await request(app)
       .post('/api/v1/auth/login')
       .set('X-Client-Type', 'web')
-      .send({ email: 'sam@vardhman.test', password: 'AdminPass!123' });
+      .send({ username: 'sam', password: 'AdminPass!123' });
 
     expect(loginRes.status).toBe(200);
     expect(loginRes.body.token).toBeUndefined();
@@ -228,5 +294,75 @@ describe('Module 2 Auth HTTP integration', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.message).toMatch(/If an eligible account/);
+  });
+
+  it('registers customer (forcing role=customer), supports customer login, Google login, and ENABLE_PHONE_OTP=false', async () => {
+    const { app } = await makeAuthApp({
+      enablePhoneOtp: false,
+      googleVerifier: {
+        verifyIdToken: async (tok) => {
+          if (tok.startsWith('admin-')) {
+            return { sub: 'g-adm', email: 'sam@vardhman.test', name: 'Sam', emailVerified: true };
+          }
+          if (tok.startsWith('cust-')) {
+            return { sub: 'g-cust', email: 'gparent@test.com', name: 'G Parent', emailVerified: true };
+          }
+          const { AppError } = await import('../../utils/AppError');
+          throw new AppError(401, 'UNAUTHENTICATED', 'Invalid token');
+        },
+      },
+    });
+
+    // Phone OTP disabled -> 404
+    const otpDisabled = await request(app)
+      .post('/api/v1/auth/otp/request')
+      .send({ phone: '9876543210' });
+    expect(otpDisabled.status).toBe(404);
+
+    // Register forces role=customer even if client tries role=admin
+    const reg = await request(app)
+      .post('/api/v1/auth/register')
+      .send({
+        name: 'Buyer One',
+        email: 'buyer1@test.com',
+        password: 'StrongPassword!123',
+        role: 'admin',
+      });
+    expect(reg.status).toBe(201);
+    expect(reg.body.user.role).toBe('customer');
+    expect(JSON.stringify(reg.body)).not.toContain('passwordHash');
+
+    // Customer login works
+    const clogin = await request(app)
+      .post('/api/v1/auth/customer/login')
+      .set('X-Client-Type', 'web')
+      .send({ email: 'buyer1@test.com', password: 'StrongPassword!123' });
+    expect(clogin.status).toBe(200);
+    expect(clogin.body.csrfToken).toBeTruthy();
+
+    // Google login: valid customer -> 200, admin email -> 403, bad token -> 401
+    const gOk = await request(app)
+      .post('/api/v1/auth/google')
+      .send({ idToken: 'cust-valid-google-id-token-123456' });
+    expect(gOk.status).toBe(200);
+    expect(gOk.body.user.role).toBe('customer');
+
+    const gAdmin = await request(app)
+      .post('/api/v1/auth/google')
+      .send({ idToken: 'admin-valid-google-id-token-123456' });
+    expect(gAdmin.status).toBe(403);
+
+    const gBad = await request(app)
+      .post('/api/v1/auth/google')
+      .send({ idToken: 'bad-invalid-google-id-token-123456' });
+    expect(gBad.status).toBe(401);
+
+    // Unconfigured Google verifier -> 503
+    const unconf = await makeAuthApp();
+    const g503 = await request(unconf.app)
+      .post('/api/v1/auth/google')
+      .send({ idToken: 'cust-valid-google-id-token-123456' });
+    expect(g503.status).toBe(503);
+    expect(g503.body.code).toBe('SERVICE_UNAVAILABLE');
   });
 });

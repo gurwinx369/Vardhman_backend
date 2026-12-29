@@ -20,15 +20,15 @@ function makeNotificationsApp() {
   const secret = 'a'.repeat(40);
   const users: Record<'customer' | 'staffA' | 'staffB', User> = {
     customer: {
-      id: randomUUID(), name: 'Cust', phone: '+919876543210', email: null,
+      id: randomUUID(), name: 'Cust', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543210', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     staffA: {
-      id: randomUUID(), name: 'Staff A', phone: null, email: 'a@v.test',
+      id: randomUUID(), name: 'Staff A', username: null, googleSub: null, emailVerifiedAt: null, phone: null, email: 'a@v.test',
       role: 'staff', passwordHash: 'h', active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     staffB: {
-      id: randomUUID(), name: 'Staff B', phone: null, email: 'b@v.test',
+      id: randomUUID(), name: 'Staff B', username: null, googleSub: null, emailVerifiedAt: null, phone: null, email: 'b@v.test',
       role: 'staff', passwordHash: 'h', active: true, createdAt: new Date(), updatedAt: new Date(),
     },
   };

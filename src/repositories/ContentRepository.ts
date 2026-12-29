@@ -46,6 +46,7 @@ export interface SettingsUpdateData {
   freeDeliveryAbove?: number | null;
   exchangeDays?: number;
   dailyRevenueTarget?: number;
+  shopContactPhone?: string | null;
 }
 
 export interface ContentStore {

@@ -1,6 +1,7 @@
 import type { User } from '@prisma/client';
 import type { AuthStore } from '../repositories/AuthRepository';
 import type { EmailSender, OtpSender } from './senders';
+import type { GoogleTokenVerifier } from './googleTokenVerifier';
 import type { AuthUserSummary } from '../types/auth';
 import { AppError } from '../utils/AppError';
 import {
@@ -17,6 +18,13 @@ import { signAccessToken } from '../utils/jwt';
 
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+let dummyHashPromise: Promise<string> | null = null;
+function getDummyPasswordHash(): Promise<string> {
+  if (!dummyHashPromise) {
+    dummyHashPromise = hashPassword('invalid-timing-guard-placeholder');
+  }
+  return dummyHashPromise;
+}
 
 export interface AuthServiceConfig {
   jwtAccessSecret: string;
@@ -40,6 +48,7 @@ function toUserSummary(user: User): AuthUserSummary {
     name: user.name,
     initials: getInitials(user.name),
     role: user.role,
+    ...(user.username ? { username: user.username } : {}),
     ...(user.email ? { email: user.email } : {}),
     ...(user.phone ? { phone: user.phone } : {}),
   };
@@ -50,7 +59,8 @@ export class AuthService {
     private readonly authStore: AuthStore,
     private readonly otpSender: OtpSender,
     private readonly emailSender: EmailSender,
-    private readonly config: AuthServiceConfig
+    private readonly config: AuthServiceConfig,
+    private readonly googleTokenVerifier?: GoogleTokenVerifier
   ) {}
 
   async requestOtp(phone: string): Promise<{ message: string; expiresInSec: number }> {
@@ -108,19 +118,127 @@ export class AuthService {
     return this.issueNewSession(user);
   }
 
-  async loginWithPassword(email: string, password: string): Promise<SessionIssuedResult> {
-    const user = await this.authStore.findUserByEmail(email);
-    // Generic error for unknown user, customer-without-password, inactive account, or bad password
-    if (!user || !user.passwordHash || !user.active || user.role === 'customer') {
-      throw new AppError(401, 'UNAUTHENTICATED', 'Invalid email or password');
+  async loginWithPassword(username: string, password: string): Promise<SessionIssuedResult> {
+    const normalized = username.trim().toLowerCase();
+    const user = await this.authStore.findUserByUsername(normalized);
+    // Run bcrypt even when user is missing/ineligible to reduce timing enumeration
+    const hashToCheck = user?.passwordHash ?? (await getDummyPasswordHash());
+    const valid = await verifyPassword(password, hashToCheck);
+
+    if (!user || !user.passwordHash || !user.active || user.role === 'customer' || !valid) {
+      throw new AppError(401, 'UNAUTHENTICATED', 'Invalid username or password');
     }
 
-    const valid = await verifyPassword(password, user.passwordHash);
-    if (!valid) {
+    return this.issueNewSession(user);
+  }
+
+  async registerCustomer(input: {
+    name: string;
+    email: string;
+    password: string;
+    phone?: string;
+  }): Promise<SessionIssuedResult> {
+    const email = input.email.trim().toLowerCase();
+    const existingEmail = await this.authStore.findUserByEmail(email);
+    if (existingEmail) {
+      throw new AppError(409, 'CONFLICT', 'An account with this email already exists');
+    }
+
+    if (input.phone) {
+      const existingPhone = await this.authStore.findUserByPhone(input.phone);
+      if (existingPhone) {
+        throw new AppError(409, 'CONFLICT', 'An account with this phone number already exists');
+      }
+    }
+
+    const passwordHash = await hashPassword(input.password);
+    const user = await this.authStore.createEmailCustomerUser({
+      name: input.name.trim(),
+      email,
+      passwordHash,
+      phone: input.phone,
+    });
+
+    return this.issueNewSession(user);
+  }
+
+  async loginCustomer(email: string, password: string): Promise<SessionIssuedResult> {
+    const normalized = email.trim().toLowerCase();
+    const user = await this.authStore.findUserByEmail(normalized);
+    // Run bcrypt even when user is missing/ineligible to reduce timing enumeration
+    const hashToCheck = user?.passwordHash ?? (await getDummyPasswordHash());
+    const valid = await verifyPassword(password, hashToCheck);
+
+    if (!user || !user.passwordHash || !user.active || user.role !== 'customer' || !valid) {
       throw new AppError(401, 'UNAUTHENTICATED', 'Invalid email or password');
     }
 
     return this.issueNewSession(user);
+  }
+
+  async loginWithGoogle(idToken: string): Promise<SessionIssuedResult> {
+    if (!this.googleTokenVerifier) {
+      throw new AppError(
+        503,
+        'SERVICE_UNAVAILABLE',
+        'Google sign-in is not configured on this server'
+      );
+    }
+
+    const identity = await this.googleTokenVerifier.verifyIdToken(idToken);
+    if (!identity.emailVerified) {
+      throw new AppError(401, 'UNAUTHENTICATED', 'Google email is not verified');
+    }
+
+    // 1. Existing linked Google identity
+    const bySub = await this.authStore.findUserByGoogleSub(identity.sub);
+    if (bySub) {
+      if (bySub.role !== 'customer') {
+        throw new AppError(
+          403,
+          'FORBIDDEN',
+          'Staff and admin accounts must sign in with username and password'
+        );
+      }
+      if (!bySub.active) {
+        throw new AppError(401, 'UNAUTHENTICATED', 'Account is disabled');
+      }
+      return this.issueNewSession(bySub);
+    }
+
+    // 2. Existing user with same verified email
+    const byEmail = await this.authStore.findUserByEmail(identity.email);
+    if (byEmail) {
+      if (byEmail.role !== 'customer') {
+        throw new AppError(
+          403,
+          'FORBIDDEN',
+          'Staff and admin accounts must sign in with username and password'
+        );
+      }
+      if (!byEmail.active) {
+        throw new AppError(401, 'UNAUTHENTICATED', 'Account is disabled');
+      }
+      // Pre-hijack defense: clear unverified passwordHash when first linking Google identity
+      const clearUnverifiedPassword = byEmail.emailVerifiedAt === null;
+      const linked = await this.authStore.linkGoogleSub(
+        byEmail.id,
+        identity.sub,
+        clearUnverifiedPassword
+      );
+      if (clearUnverifiedPassword) {
+        await this.authStore.revokeAllUserSessions(byEmail.id);
+      }
+      return this.issueNewSession(linked);
+    }
+
+    // 3. New customer account
+    const created = await this.authStore.createGoogleCustomerUser({
+      name: identity.name,
+      email: identity.email,
+      googleSub: identity.sub,
+    });
+    return this.issueNewSession(created);
   }
 
   async refreshSession(rawRefreshToken: string): Promise<SessionIssuedResult> {
@@ -181,7 +299,7 @@ export class AuthService {
     };
 
     const user = await this.authStore.findUserByEmail(email);
-    if (!user || !user.active || user.role === 'customer') {
+    if (!user || !user.active || !user.email) {
       return generic;
     }
 
@@ -193,7 +311,7 @@ export class AuthService {
 
     const baseUrl = this.config.webAppUrl || 'http://localhost:3000';
     const resetUrl = `${baseUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
-    await this.emailSender.sendPasswordReset(user.email!, resetUrl);
+    await this.emailSender.sendPasswordReset(user.email, resetUrl);
 
     return generic;
   }

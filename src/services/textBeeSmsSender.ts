@@ -9,6 +9,19 @@ import {
 const TEXTBEE_SEND_SMS_URL = 'https://api.textbee.dev/api/v1/gateway/send-sms';
 const REQUEST_TIMEOUT_MS = 10_000;
 
+function formatIstDateTime(raw: unknown): string {
+  if (!raw) return '';
+  const d = new Date(String(raw));
+  if (Number.isNaN(d.getTime())) return String(raw);
+  return (
+    new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(d) + ' IST'
+  );
+}
+
 function formatOrderSmsMessage(template: string, payload: Record<string, unknown>): string {
   const orderNumber = String(payload.orderNumber ?? 'your order');
   const status = String(payload.status ?? 'updated');
@@ -17,6 +30,15 @@ function formatOrderSmsMessage(template: string, payload: Record<string, unknown
   switch (template) {
     case 'order_placed':
       return `Vardhman Uniforms: Order ${orderNumber}${total} confirmed. Thank you for shopping with us.`;
+    case 'order_accepted': {
+      const when = formatIstDateTime(payload.deliveryDateTime);
+      const phone = payload.adminContactPhone ? ` Contact: ${payload.adminContactPhone}.` : '';
+      return `Vardhman Uniforms: Order ${orderNumber} accepted.${when ? ` Delivery: ${when}.` : ''}${phone}`;
+    }
+    case 'order_rejected': {
+      const reason = payload.reason ? ` Reason: ${String(payload.reason)}.` : '';
+      return `Vardhman Uniforms: Order ${orderNumber} was rejected.${reason}`;
+    }
     case 'order_shipped':
       return `Vardhman Uniforms: Order ${orderNumber} has been shipped.`;
     case 'order_out_for_delivery':

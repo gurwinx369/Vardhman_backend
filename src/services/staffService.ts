@@ -13,6 +13,7 @@ import { generateOpaqueToken, hashPassword, hashToken } from '../utils/crypto';
 export interface StaffDto {
   id: string;
   name: string;
+  username: string | null;
   email: string | null;
   role: string;
   active: boolean;
@@ -23,6 +24,7 @@ function toStaffDto(user: StaffRecord): StaffDto {
   return {
     id: user.id,
     name: user.name,
+    username: user.username,
     email: user.email,
     role: user.role,
     active: user.active,
@@ -50,13 +52,21 @@ export class StaffService {
   }
 
   async inviteStaff(actorId: string, input: CreateStaffInput): Promise<StaffDto> {
-    const normalizedEmail = input.email.trim().toLowerCase();
-    const existing = await this.store.findByEmail(normalizedEmail);
-    if (existing) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'A user with this email already exists');
+    const normalizedUsername = input.username.trim().toLowerCase();
+    const existingUsername = await this.store.findByUsername(normalizedUsername);
+    if (existingUsername) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'A user with this username already exists');
     }
 
-    const usesInviteLink = !input.password;
+    const normalizedEmail = input.email ? input.email.trim().toLowerCase() : null;
+    if (normalizedEmail) {
+      const existing = await this.store.findByEmail(normalizedEmail);
+      if (existing) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'A user with this email already exists');
+      }
+    }
+
+    const usesInviteLink = !input.password && Boolean(normalizedEmail);
     const rawPassword = input.password ?? generateOpaqueToken(32);
     const passwordHash = await hashPassword(rawPassword);
 
@@ -71,6 +81,7 @@ export class StaffService {
 
     const created = await this.store.createStaff({
       name: input.name,
+      username: normalizedUsername,
       email: normalizedEmail,
       role: input.role,
       passwordHash,
@@ -78,7 +89,7 @@ export class StaffService {
       resetExpiresAt,
     });
 
-    if (resetTokenRaw && this.options.webAppUrl) {
+    if (resetTokenRaw && normalizedEmail && this.options.webAppUrl) {
       const resetUrl = `${this.options.webAppUrl}/reset-password?token=${encodeURIComponent(resetTokenRaw)}`;
       await this.emailSender.sendPasswordReset(normalizedEmail, resetUrl);
     }
@@ -89,10 +100,41 @@ export class StaffService {
       entity: 'user',
       entityId: created.id,
       before: null,
-      after: { name: created.name, email: created.email, role: created.role, active: created.active },
+      after: {
+        name: created.name,
+        username: created.username,
+        email: created.email,
+        role: created.role,
+        active: created.active,
+      },
     });
 
     return toStaffDto(created);
+  }
+
+  async resetStaffPassword(
+    actorId: string,
+    staffId: string,
+    newPassword: string
+  ): Promise<{ reset: true }> {
+    const existing = await this.store.findStaffById(staffId);
+    if (!existing) {
+      throw new AppError(404, 'NOT_FOUND', 'Staff member not found');
+    }
+
+    const passwordHash = await hashPassword(newPassword);
+    await this.store.resetPasswordAndRevokeSessions(staffId, passwordHash);
+
+    await this.auditLogger?.log({
+      actorId,
+      action: 'STAFF_PASSWORD_RESET',
+      entity: 'user',
+      entityId: staffId,
+      before: null,
+      after: { username: existing.username, sessionsRevoked: true },
+    });
+
+    return { reset: true };
   }
 
   async updateStaff(

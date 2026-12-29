@@ -41,7 +41,7 @@ function createHarness() {
   ];
 
   const settings: Setting = {
-    id: 1, deliveryFee: 5_000, freeDeliveryAbove: 100_000, exchangeDays: 7, dailyRevenueTarget: 0, updatedAt: new Date(),
+    id: 1, deliveryFee: 5_000, freeDeliveryAbove: 100_000, exchangeDays: 7, dailyRevenueTarget: 0, shopContactPhone: null, updatedAt: new Date(),
   };
 
   function makeOrder(opts: {
@@ -98,6 +98,12 @@ function createHarness() {
       trackingNumber: null,
       eta: null,
       cancelReason: null,
+      deliveryDateTime: null,
+      adminContactPhone: null,
+      acceptedAt: null,
+      acceptedById: null,
+      rejectedAt: null,
+      rejectedById: null,
       idempotencyKey: `idem-${orderId.slice(0, 8)}`,
       createdAt: new Date(),
       updatedAt: new Date(),

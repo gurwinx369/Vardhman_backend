@@ -12,7 +12,7 @@ function createHarness() {
   const schoolId = randomUUID();
 
   let profile: ProfileUserRecord = {
-    id: userId, name: 'Asha', email: 'asha@v.test', phone: '+919876543210',
+    id: userId, name: 'Asha', username: null, googleSub: null, emailVerifiedAt: null, email: 'asha@v.test', phone: '+919876543210',
     role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     userSchools: [],
   };
@@ -89,7 +89,7 @@ function createHarness() {
   };
 
   return {
-    userId, otherUserId, variantId, schoolId,
+    userId, otherUserId, variantId, schoolId, store,
     service: new UserService(store),
     setVariantPrice: (paise: number) => { variantPricePaise = paise; },
     setVariantStock: (stock: number, reserved = 0) => { variantStock = stock; variantReserved = reserved; },
@@ -134,5 +134,36 @@ describe('UserService', () => {
       })
     ).rejects.toMatchObject({ statusCode: 404 });
     await expect(h.service.deleteAddress(h.otherUserId, a1.id)).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  it('rejects non-serviceable pincode on createAddress and updateAddress when checker is wired', async () => {
+    const h = createHarness();
+    const { AppError } = await import('../../utils/AppError');
+    const checker = {
+      isServiceable: async (p: string) => p === '151001',
+      assertServiceable: async (p: string) => {
+        if (p !== '151001') {
+          throw new AppError(422, 'PINCODE_NOT_SERVICEABLE', 'Not serviceable');
+        }
+      },
+    };
+    const svc = new UserService(h.store, checker);
+
+    await expect(
+      svc.createAddress(h.userId, {
+        name: 'Delhi Home', phone: '+919876543210', line: 'Connaught Place', city: 'Delhi', state: 'Delhi', pincode: '110001',
+      })
+    ).rejects.toMatchObject({ statusCode: 422, code: 'PINCODE_NOT_SERVICEABLE' });
+
+    const ok = await svc.createAddress(h.userId, {
+      name: 'Bathinda Home', phone: '+919876543210', line: 'Model Town Phase 1', city: 'Bathinda', state: 'Punjab', pincode: '151001',
+    });
+    expect(ok.pincode).toBe('151001');
+
+    await expect(
+      svc.updateAddress(h.userId, ok.id, {
+        name: 'Bathinda Home', phone: '+919876543210', line: 'Model Town Phase 1', city: 'Delhi', state: 'Delhi', pincode: '110001',
+      })
+    ).rejects.toMatchObject({ statusCode: 422, code: 'PINCODE_NOT_SERVICEABLE' });
   });
 });

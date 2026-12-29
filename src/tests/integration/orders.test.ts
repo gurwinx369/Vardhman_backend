@@ -24,15 +24,15 @@ function makeOrderApp() {
   const secret = 'a'.repeat(40);
   const users: Record<'customerA' | 'customerB' | 'admin', User> = {
     customerA: {
-      id: randomUUID(), name: 'Parent A', phone: '+919876543210', email: null,
+      id: randomUUID(), name: 'Parent A', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543210', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     customerB: {
-      id: randomUUID(), name: 'Parent B', phone: '+919876543211', email: null,
+      id: randomUUID(), name: 'Parent B', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543211', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     admin: {
-      id: randomUUID(), name: 'Admin', phone: null, email: 'admin@v.test',
+      id: randomUUID(), name: 'Admin', username: null, googleSub: null, emailVerifiedAt: null, phone: null, email: 'admin@v.test',
       role: 'admin', passwordHash: 'h', active: true, createdAt: new Date(), updatedAt: new Date(),
     },
   };
@@ -106,6 +106,7 @@ function makeOrderApp() {
     freeDeliveryAbove: 100000, // ₹1000
     exchangeDays: 7,
     dailyRevenueTarget: 0,
+    shopContactPhone: '+919876500001',
     updatedAt: new Date(),
   };
 
@@ -116,6 +117,7 @@ function makeOrderApp() {
     getPricedVariants: async (ids) => variants.filter((v) => ids.includes(v.id)),
     getSettings: async () => settings,
     findUserAddress: async (uid, aid) => (addressA.userId === uid && addressA.id === aid ? addressA : null),
+    findActorPhone: async () => '+919876500099',
     findByIdempotencyKey: async (uid, key) =>
       orders.find((o) => o.userId === uid && o.idempotencyKey === key) ?? null,
     createOrderAtomic: async (input: CreateOrderTransactionInput) => {
@@ -138,6 +140,12 @@ function makeOrderApp() {
         trackingNumber: null,
         eta: null,
         cancelReason: null,
+        deliveryDateTime: null,
+        adminContactPhone: null,
+        acceptedAt: null,
+        acceptedById: null,
+        rejectedAt: null,
+        rejectedById: null,
         idempotencyKey: input.idempotencyKey,
         createdAt: now,
         updatedAt: now,
@@ -181,6 +189,28 @@ function makeOrderApp() {
       });
       return o;
     },
+    acceptOrderAtomic: async (input) => {
+      const o = orders.find((x) => x.id === input.orderId)!;
+      if (o.status !== 'placed') throw new AppError(409, 'INVALID_STATUS_TRANSITION', 'Already decided');
+      o.status = 'accepted';
+      o.deliveryDateTime = input.deliveryDateTime;
+      o.adminContactPhone = input.adminContactPhone;
+      o.acceptedAt = new Date();
+      o.acceptedById = input.actorId;
+      o.events.push({ id: randomUUID(), orderId: o.id, status: 'accepted', note: input.note ?? 'Order accepted', actorId: input.actorId, createdAt: new Date() });
+      return o;
+    },
+    rejectOrderAtomic: async (input) => {
+      const o = orders.find((x) => x.id === input.orderId)!;
+      if (o.status !== 'placed') throw new AppError(409, 'INVALID_STATUS_TRANSITION', 'Already decided');
+      o.status = 'rejected';
+      o.cancelReason = input.reason;
+      o.rejectedAt = new Date();
+      o.rejectedById = input.actorId;
+      o.events.push({ id: randomUUID(), orderId: o.id, status: 'rejected', note: input.reason, actorId: input.actorId, createdAt: new Date() });
+      return o;
+    },
+    markPaymentNeedsManualRefund: async () => undefined,
   };
 
   const couponValidator = {
@@ -334,6 +364,14 @@ describe('Module 9 Orders HTTP integration', () => {
     expect(recent.status).toBe(200);
     expect(recent.body[0].status).toBe('new');
 
+    // Direct PATCH /status with accepted/rejected must be rejected (400)
+    expect(
+      (await request(app).patch(`/api/v1/admin/orders/${createRes.body.id}/status`).set('Authorization', authAdmin).send({ status: 'accepted' })).status
+    ).toBe(400);
+    expect(
+      (await request(app).patch(`/api/v1/admin/orders/${createRes.body.id}/status`).set('Authorization', authAdmin).send({ status: 'rejected' })).status
+    ).toBe(400);
+
     // Invalid jump -> 409
     const badJump = await request(app)
       .patch(`/api/v1/admin/orders/${createRes.body.id}/status`)
@@ -341,6 +379,28 @@ describe('Module 9 Orders HTTP integration', () => {
       .send({ status: 'delivered' });
     expect(badJump.status).toBe(409);
     expect(badJump.body.code).toBe('INVALID_STATUS_TRANSITION');
+
+    // Accept with future deliveryDateTime -> 200 & visible on customer GET /orders/:id
+    const deliveryIso = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString();
+    const accRes = await request(app)
+      .post(`/api/v1/admin/orders/${createRes.body.id}/accept`)
+      .set('Authorization', authAdmin)
+      .send({ deliveryDateTime: deliveryIso });
+    expect(accRes.status).toBe(200);
+    expect(accRes.body.status).toBe('accepted');
+    expect(accRes.body.adminContactPhone).toBe('+919876500001');
+
+    const custView = await request(app).get(`/api/v1/orders/${createRes.body.id}`).set('Authorization', authA);
+    expect(custView.status).toBe(200);
+    expect(custView.body.deliveryDateTime).toBe(deliveryIso);
+    expect(custView.body.adminContactPhone).toBe('+919876500001');
+
+    // Double-decision (reject after accept) -> 409
+    const rejAfterAcc = await request(app)
+      .post(`/api/v1/admin/orders/${createRes.body.id}/reject`)
+      .set('Authorization', authAdmin)
+      .send({ reason: 'Changed mind' });
+    expect(rejAfterAcc.status).toBe(409);
 
     // Full forward lifecycle
     for (const status of ['packed', 'shipped', 'out-for-delivery', 'delivered']) {
@@ -354,5 +414,23 @@ describe('Module 9 Orders HTTP integration', () => {
         expect(r.body.paymentStatus).toBe('paid');
       }
     }
+
+    // Separate order rejected with valid reason -> 200; short reason -> 400
+    const rejOrder = await request(app)
+      .post('/api/v1/orders')
+      .set('Authorization', authA)
+      .set('Idempotency-Key', 'reject-order-key-1')
+      .send({ items: [{ variantId, qty: 1 }], addressId: addressA.id, paymentMethod: 'cod' });
+    expect(rejOrder.status).toBe(201);
+    expect(
+      (await request(app).post(`/api/v1/admin/orders/${rejOrder.body.id}/reject`).set('Authorization', authAdmin).send({ reason: 'No' })).status
+    ).toBe(400);
+    const rejRes = await request(app)
+      .post(`/api/v1/admin/orders/${rejOrder.body.id}/reject`)
+      .set('Authorization', authAdmin)
+      .send({ reason: 'Item out of stock' });
+    expect(rejRes.status).toBe(200);
+    expect(rejRes.body.status).toBe('rejected');
+    expect(rejRes.body.cancelReason).toBe('Item out of stock');
   });
 });

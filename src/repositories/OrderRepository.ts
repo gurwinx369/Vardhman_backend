@@ -85,10 +85,26 @@ export interface UpdateOrderStatusTransactionInput {
   items: StockReserveItem[];
 }
 
+export interface AcceptOrderTransactionInput {
+  orderId: string;
+  actorId: string;
+  deliveryDateTime: Date;
+  adminContactPhone: string | null;
+  note?: string;
+}
+
+export interface RejectOrderTransactionInput {
+  orderId: string;
+  actorId: string;
+  reason: string;
+  items: StockReserveItem[];
+}
+
 export interface OrderStore {
   getPricedVariants(variantIds: string[]): Promise<PricedVariantRecord[]>;
   getSettings(): Promise<Setting>;
   findUserAddress(userId: string, addressId: string): Promise<Address | null>;
+  findActorPhone(userId: string): Promise<string | null>;
   findByIdempotencyKey(userId: string, idempotencyKey: string): Promise<OrderWithDetails | null>;
   createOrderAtomic(input: CreateOrderTransactionInput): Promise<{ order: OrderWithDetails; created: boolean }>;
   listCustomerOrders(userId: string, status: OrderStatus | undefined, skip: number, take: number): Promise<{ items: OrderWithDetails[]; total: number }>;
@@ -97,6 +113,9 @@ export interface OrderStore {
   listAdminOrders(filter: { status?: OrderStatus; query?: string; skip: number; take: number }): Promise<{ items: OrderWithDetails[]; total: number }>;
   findAdminOrderById(orderId: string): Promise<OrderWithDetails | null>;
   transitionOrderStatus(input: UpdateOrderStatusTransactionInput): Promise<OrderWithDetails>;
+  acceptOrderAtomic(input: AcceptOrderTransactionInput): Promise<OrderWithDetails>;
+  rejectOrderAtomic(input: RejectOrderTransactionInput): Promise<OrderWithDetails>;
+  markPaymentNeedsManualRefund(orderId: string): Promise<void>;
 }
 
 const ORDER_INCLUDE = {
@@ -153,6 +172,14 @@ export class OrderRepository implements OrderStore {
 
   findUserAddress(userId: string, addressId: string): Promise<Address | null> {
     return this.prisma.address.findFirst({ where: { id: addressId, userId } });
+  }
+
+  async findActorPhone(userId: string): Promise<string | null> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { phone: true },
+    });
+    return user?.phone ?? null;
   }
 
   findByIdempotencyKey(userId: string, idempotencyKey: string): Promise<OrderWithDetails | null> {
@@ -236,7 +263,7 @@ export class OrderRepository implements OrderStore {
         }
 
         return created;
-      });
+      }, { maxWait: 10_000, timeout: 20_000 });
 
       return { order, created: true };
     } catch (err) {
@@ -385,6 +412,88 @@ export class OrderRepository implements OrderStore {
         where: { id: input.orderId },
         include: ORDER_INCLUDE,
       });
+    }, { maxWait: 10_000, timeout: 20_000 });
+  }
+
+  acceptOrderAtomic(input: AcceptOrderTransactionInput): Promise<OrderWithDetails> {
+    return this.prisma.$transaction(async (tx) => {
+      const now = new Date();
+      const claimed = await tx.order.updateMany({
+        where: { id: input.orderId, status: 'placed' },
+        data: {
+          status: 'accepted',
+          deliveryDateTime: input.deliveryDateTime,
+          adminContactPhone: input.adminContactPhone,
+          acceptedAt: now,
+          acceptedById: input.actorId,
+        },
+      });
+      if (claimed.count === 0) {
+        throw new AppError(
+          409,
+          'INVALID_STATUS_TRANSITION',
+          'Order is no longer awaiting acceptance; please refresh'
+        );
+      }
+
+      await tx.orderEvent.create({
+        data: {
+          orderId: input.orderId,
+          status: 'accepted',
+          note: input.note || 'Order accepted',
+          actorId: input.actorId,
+        },
+      });
+
+      return tx.order.findUniqueOrThrow({
+        where: { id: input.orderId },
+        include: ORDER_INCLUDE,
+      });
+    }, { maxWait: 10_000, timeout: 20_000 });
+  }
+
+  rejectOrderAtomic(input: RejectOrderTransactionInput): Promise<OrderWithDetails> {
+    return this.prisma.$transaction(async (tx) => {
+      const now = new Date();
+      const claimed = await tx.order.updateMany({
+        where: { id: input.orderId, status: 'placed' },
+        data: {
+          status: 'rejected',
+          cancelReason: input.reason,
+          rejectedAt: now,
+          rejectedById: input.actorId,
+        },
+      });
+      if (claimed.count === 0) {
+        throw new AppError(
+          409,
+          'INVALID_STATUS_TRANSITION',
+          'Order is no longer awaiting acceptance; please refresh'
+        );
+      }
+
+      await releaseReservedStock(tx, input.items);
+
+      await tx.orderEvent.create({
+        data: {
+          orderId: input.orderId,
+          status: 'rejected',
+          note: input.reason,
+          actorId: input.actorId,
+        },
+      });
+
+      return tx.order.findUniqueOrThrow({
+        where: { id: input.orderId },
+        include: ORDER_INCLUDE,
+      });
+    }, { maxWait: 10_000, timeout: 20_000 });
+  }
+
+  async markPaymentNeedsManualRefund(orderId: string): Promise<void> {
+    await this.prisma.payment.updateMany({
+      where: { orderId },
+      data: { needsManualRefund: true },
     });
   }
 }

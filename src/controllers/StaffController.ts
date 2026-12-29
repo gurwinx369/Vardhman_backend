@@ -2,6 +2,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { BaseController } from './BaseController';
 import type { StaffService } from '../services/staffService';
 import type {
+  AdminResetPasswordInput,
   CreateStaffInput,
   StaffListQuery,
   UpdateStaffInput,
@@ -50,6 +51,21 @@ export class StaffController extends BaseController {
         req.body as UpdateStaffInput
       );
       this.handleSuccess(res, updated, 200);
+    } catch (err) {
+      this.handleError(err, next);
+    }
+  }
+
+  async resetPassword(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = (res.locals.validated?.params?.id ?? req.params.id) as string;
+      const { newPassword } = req.body as AdminResetPasswordInput;
+      const result = await this.staffService.resetStaffPassword(
+        getActorId(req),
+        id,
+        newPassword
+      );
+      this.handleSuccess(res, result, 200);
     } catch (err) {
       this.handleError(err, next);
     }

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { paginationQuerySchema } from './pagination.schema';
 import { createImageUrlSchema } from './imageUrl';
+import { normalizeIndianPhone } from './auth.schema';
 
 export const COUPON_TYPES = ['percent', 'fixed'] as const;
 
@@ -144,6 +145,15 @@ export const updateSettingsSchema = z
     freeDeliveryAbove: z.coerce.number().finite().min(0).max(1_000_000).nullable().optional(),
     exchangeDays: z.coerce.number().int().min(0).max(90).optional(),
     dailyRevenueTarget: z.coerce.number().finite().min(0).max(100_000_000).optional(),
+    shopContactPhone: z
+      .string()
+      .trim()
+      .transform(normalizeIndianPhone)
+      .refine((v) => /^\+91[6-9]\d{9}$/.test(v), {
+        message: 'Enter a valid 10-digit Indian mobile number',
+      })
+      .nullable()
+      .optional(),
   })
   .refine((d) => Object.keys(d).length > 0, { message: 'At least one field must be provided' });
 

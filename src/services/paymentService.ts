@@ -4,6 +4,7 @@ import type { Logger } from 'pino';
 import { Sentry } from '../instrument';
 import type { OrderWithPaymentAndItems, PaymentStore } from '../repositories/PaymentRepository';
 import type { PaymentGatewayProvider } from './paymentGateway';
+import type { EventNotifier } from './notificationService';
 import { razorpayWebhookSchema, type VerifyPaymentInput } from '../validators/payment.schema';
 import { AppError } from '../utils/AppError';
 import { paiseToRupees } from '../utils/money';
@@ -51,8 +52,21 @@ export class PaymentService {
     private readonly paymentStore: PaymentStore,
     private readonly gateway: PaymentGatewayProvider,
     private readonly logger: Logger,
-    private readonly options: PaymentServiceOptions = { timeoutMs: 15 * 60 * 1000 }
+    private readonly options: PaymentServiceOptions = { timeoutMs: 15 * 60 * 1000 },
+    private readonly notifier?: Pick<EventNotifier, 'notifyNewOrder'>
   ) {}
+
+  private async notifyPaidOrderIfNeeded(
+    outcome: { kind: string; order?: OrderWithPaymentAndItems }
+  ): Promise<void> {
+    if (!this.notifier || !outcome.order) return;
+    if (outcome.kind !== 'captured' && outcome.kind !== 'late_restored') return;
+    await this.notifier.notifyNewOrder(outcome.order.id).catch((err) => {
+      Sentry.captureException(err, {
+        extra: { orderId: outcome.order!.id, hook: 'notifyNewOrder', kind: outcome.kind },
+      });
+    });
+  }
 
   async createGatewayOrderForOrder(params: {
     orderId: string;
@@ -131,6 +145,8 @@ export class PaymentService {
     }
     if (outcome.kind === 'late_out_of_stock') {
       await this.tryAutoRefundLatePayment(outcome.order, input.razorpayPaymentId);
+    } else {
+      await this.notifyPaidOrderIfNeeded(outcome);
     }
 
     return toVerifyResult(outcome.order);
@@ -236,6 +252,8 @@ export class PaymentService {
 
       if (outcome.kind === 'late_out_of_stock') {
         await this.tryAutoRefundLatePayment(outcome.order, gatewayPaymentId);
+      } else {
+        await this.notifyPaidOrderIfNeeded(outcome);
       }
 
       return outcome.kind;

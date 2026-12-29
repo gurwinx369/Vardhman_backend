@@ -19,9 +19,12 @@ enum UserRole {
 model User {
   id           String               @id @default(uuid()) @db.Uuid
   name         String
+  username     String?              @unique @db.VarChar(32)
   phone        String?              @unique
-  email        String?              @unique
-  role         UserRole             @default(customer)
+  email           String?              @unique
+  googleSub       String?              @unique @map("google_sub")
+  emailVerifiedAt DateTime?            @map("email_verified_at")
+  role            UserRole             @default(customer)
   passwordHash String?              @map("password_hash")
   active       Boolean              @default(true)
   createdAt    DateTime             @default(now()) @map("created_at")
@@ -43,6 +46,7 @@ model User {
   notifications     Notification[]
   notificationReads NotificationRead[]
   auditLogs         AuditLog[]
+  deviceTokens      DevicePushToken[]
 
   @@index([role, active])
   @@map("users")
@@ -311,18 +315,33 @@ model Setting {
   freeDeliveryAbove  Int?     @map("free_delivery_above")
   exchangeDays       Int      @default(7) @map("exchange_days")
   dailyRevenueTarget Int      @default(0) @map("daily_revenue_target")
+  shopContactPhone   String?  @map("shop_contact_phone") @db.VarChar(20)
   updatedAt          DateTime @updatedAt @map("updated_at")
 
   @@map("settings")
 }
 
+model ServiceablePincode {
+  pincode   String   @id @db.VarChar(6)
+  area      String   @db.VarChar(120)
+  city      String   @default("Bathinda") @db.VarChar(80)
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([active, city])
+  @@map("serviceable_pincodes")
+}
+
 enum OrderStatus {
   placed
+  accepted
   packed
   shipped
   out_for_delivery @map("out-for-delivery")
   delivered
   cancelled
+  rejected
 }
 
 enum PaymentMethod {
@@ -355,8 +374,14 @@ model Order {
   courier         String?
   trackingNumber  String?       @map("tracking_number")
   eta             String?
-  cancelReason    String?       @map("cancel_reason")
-  idempotencyKey  String        @map("idempotency_key")
+  cancelReason      String?       @map("cancel_reason")
+  deliveryDateTime  DateTime?     @map("delivery_date_time")
+  adminContactPhone String?       @map("admin_contact_phone") @db.VarChar(20)
+  acceptedAt        DateTime?     @map("accepted_at")
+  acceptedById      String?       @map("accepted_by_id") @db.Uuid
+  rejectedAt        DateTime?     @map("rejected_at")
+  rejectedById      String?       @map("rejected_by_id") @db.Uuid
+  idempotencyKey    String        @map("idempotency_key")
   createdAt       DateTime      @default(now()) @map("created_at")
   updatedAt       DateTime      @updatedAt @map("updated_at")
   user            User          @relation(fields: [userId], references: [id], onDelete: Restrict)
@@ -511,6 +536,29 @@ enum NotificationCategory {
 enum MessageChannel {
   sms
   email
+  push
+}
+
+enum PushPlatform {
+  android
+  ios
+  web
+}
+
+model DevicePushToken {
+  id          String       @id @default(uuid()) @db.Uuid
+  userId      String       @map("user_id") @db.Uuid
+  token       String       @unique
+  platform    PushPlatform
+  deviceLabel String?      @map("device_label") @db.VarChar(80)
+  active      Boolean      @default(true)
+  lastSeenAt  DateTime     @default(now()) @map("last_seen_at")
+  createdAt   DateTime     @default(now()) @map("created_at")
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, active])
+  @@index([platform, active])
+  @@map("device_tokens")
 }
 
 enum MessageStatus {

@@ -3,10 +3,12 @@ import { BaseController } from './BaseController';
 import type { OrderService } from '../services/orderService';
 import {
   IDEMPOTENCY_KEY_REGEX,
+  type AcceptOrderInput,
   type AdminOrderListQuery,
   type CheckoutQuoteInput,
   type CreateOrderInput,
   type CustomerOrderListQuery,
+  type RejectOrderInput,
   type UpdateOrderStatusInput,
 } from '../validators/order.schema';
 import { AppError } from '../utils/AppError';
@@ -18,7 +20,10 @@ function getUserId(req: Request): string {
 }
 
 export class OrderController extends BaseController {
-  constructor(private readonly orderService: OrderService) {
+  constructor(
+    private readonly orderService: OrderService,
+    private readonly sseHeartbeatMs = 25_000
+  ) {
     super();
   }
 
@@ -119,6 +124,77 @@ export class OrderController extends BaseController {
         req.body as UpdateOrderStatusInput
       );
       this.handleSuccess(res, updated, 200);
+    } catch (err) {
+      this.handleError(err, next);
+    }
+  }
+
+  async acceptOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = (res.locals.validated?.params?.id ?? req.params.id) as string;
+      const updated = await this.orderService.acceptOrder(
+        id,
+        getUserId(req),
+        req.body as AcceptOrderInput
+      );
+      this.handleSuccess(res, updated, 200);
+    } catch (err) {
+      this.handleError(err, next);
+    }
+  }
+
+  async rejectOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = (res.locals.validated?.params?.id ?? req.params.id) as string;
+      const updated = await this.orderService.rejectOrder(
+        id,
+        getUserId(req),
+        req.body as RejectOrderInput
+      );
+      this.handleSuccess(res, updated, 200);
+    } catch (err) {
+      this.handleError(err, next);
+    }
+  }
+
+  async streamOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = (res.locals.validated?.params?.id ?? req.params.id) as string;
+      const userId = getUserId(req);
+      const role = req.auth?.user.role;
+      const isStaff = role === 'staff' || role === 'admin';
+
+      // Authorize strictly before opening stream (IDOR returns 404)
+      const initial = isStaff
+        ? await this.orderService.getAdminOrder(id)
+        : await this.orderService.getCustomerOrder(userId, id);
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      res.write(`event: connected\ndata: ${JSON.stringify({ id: initial.id, status: initial.status })}\n\n`);
+
+      const unsubscribe = this.orderService.subscribeOrderUpdates(id, (event) => {
+        if (res.writableEnded) return;
+        res.write(`event: order_updated\ndata: ${JSON.stringify(event)}\n\n`);
+      });
+
+      const heartbeat = setInterval(() => {
+        if (res.writableEnded) return;
+        res.write(': keepalive\n\n');
+      }, this.sseHeartbeatMs);
+      heartbeat.unref?.();
+
+      const cleanup = () => {
+        clearInterval(heartbeat);
+        unsubscribe();
+      };
+
+      req.on('close', cleanup);
+      res.on('close', cleanup);
     } catch (err) {
       this.handleError(err, next);
     }

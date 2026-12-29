@@ -1,5 +1,6 @@
 import type { Address } from '@prisma/client';
 import type { CartItemWithDetails, ProfileUserRecord, UserStore } from '../repositories/UserRepository';
+import type { PincodeChecker } from './pincodeService';
 import { toWebsiteProductDto, type WebsiteProductDto } from './productFormatters';
 import type {
   AddressBodyInput,
@@ -109,7 +110,10 @@ function buildCartDto(rows: CartItemWithDetails[]): CartDto {
 }
 
 export class UserService {
-  constructor(private readonly userStore: UserStore) {}
+  constructor(
+    private readonly userStore: UserStore,
+    private readonly pincodeChecker?: PincodeChecker
+  ) {}
 
   async getProfile(userId: string): Promise<UserProfileDto> {
     const user = await this.userStore.getProfile(userId);
@@ -144,7 +148,10 @@ export class UserService {
     return this.userStore.listAddresses(userId);
   }
 
-  createAddress(userId: string, input: AddressBodyInput): Promise<Address> {
+  async createAddress(userId: string, input: AddressBodyInput): Promise<Address> {
+    if (this.pincodeChecker) {
+      await this.pincodeChecker.assertServiceable(input.pincode);
+    }
     return this.userStore.createAddress(userId, input);
   }
 
@@ -153,6 +160,9 @@ export class UserService {
     addressId: string,
     input: AddressBodyInput
   ): Promise<Address> {
+    if (this.pincodeChecker) {
+      await this.pincodeChecker.assertServiceable(input.pincode);
+    }
     const updated = await this.userStore.updateAddress(userId, addressId, input);
     if (!updated) throw new AppError(404, 'NOT_FOUND', 'Address not found');
     return updated;

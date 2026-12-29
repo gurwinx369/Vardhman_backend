@@ -18,6 +18,17 @@ export function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function formatIstDateTime(raw: unknown): string {
+  if (!raw) return '';
+  const d = new Date(String(raw));
+  if (Number.isNaN(d.getTime())) return String(raw);
+  return new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(d) + ' IST';
+}
+
 function buildOrderEmailContent(template: string, payload: Record<string, unknown>): {
   subject: string;
   text: string;
@@ -26,18 +37,34 @@ function buildOrderEmailContent(template: string, payload: Record<string, unknow
   const orderNumber = String(payload.orderNumber ?? 'your order');
   const status = String(payload.status ?? 'updated');
   const total = payload.total !== undefined ? `Rs. ${payload.total}` : '';
+  const deliveryStr = formatIstDateTime(payload.deliveryDateTime);
+  const adminPhone = payload.adminContactPhone ? String(payload.adminContactPhone) : '';
+  const reason = payload.reason ? String(payload.reason) : '';
 
   const subjects: Record<string, string> = {
     order_placed: `Order Confirmed — ${orderNumber}`,
+    order_accepted: `Order Accepted — ${orderNumber}`,
+    order_rejected: `Order Rejected — ${orderNumber}`,
     order_shipped: `Order Shipped — ${orderNumber}`,
     order_out_for_delivery: `Out for Delivery — ${orderNumber}`,
     order_delivered: `Order Delivered — ${orderNumber}`,
     order_cancelled: `Order Cancelled — ${orderNumber}`,
   };
   const subject = subjects[template] ?? `Order Update — ${orderNumber}`;
-  const summaryLine = total
+
+  let summaryLine = total
     ? `Your Vardhman School Uniforms order ${orderNumber} (${total}) is now: ${status}.`
     : `Your Vardhman School Uniforms order ${orderNumber} is now: ${status}.`;
+  if (template === 'order_accepted') {
+    const parts = [`Your Vardhman School Uniforms order ${orderNumber} has been accepted.`];
+    if (deliveryStr) parts.push(`Scheduled delivery: ${deliveryStr}.`);
+    if (adminPhone) parts.push(`Contact: ${adminPhone}.`);
+    summaryLine = parts.join(' ');
+  } else if (template === 'order_rejected') {
+    const parts = [`Your Vardhman School Uniforms order ${orderNumber} could not be accepted and was rejected.`];
+    if (reason) parts.push(`Reason: ${reason}.`);
+    summaryLine = parts.join(' ');
+  }
 
   return {
     subject,
