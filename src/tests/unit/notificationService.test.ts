@@ -105,6 +105,55 @@ function createHarness(senderOverride?: NotificationMessageSender) {
       }
       return count;
     }),
+    listVisibleForCustomer: vi.fn(async (userId, category, skip, take): Promise<{ items: NotificationWithRead[]; total: number }> => {
+      const visible = notifications.filter((n) => {
+        if (n.audience !== 'user' || n.userId !== userId) return false;
+        if (category === 'orders') return n.category === 'orders';
+        if (category === 'news') return n.category === 'system';
+        return true;
+      });
+      return {
+        total: visible.length,
+        items: visible.slice(skip, skip + take).map((n) => ({
+          ...n,
+          reads: reads.has(`${n.id}:${userId}`) ? [{ userId }] : [],
+        })),
+      };
+    }),
+    findVisibleNotificationForCustomer: vi.fn(async (userId, id) =>
+      notifications.find((n) => n.id === id && n.audience === 'user' && n.userId === userId) ?? null
+    ),
+    markAllReadForCustomer: vi.fn(async (userId) => {
+      let count = 0;
+      for (const n of notifications) {
+        if (n.audience === 'user' && n.userId === userId && !reads.has(`${n.id}:${userId}`)) {
+          reads.add(`${n.id}:${userId}`);
+          count++;
+        }
+      }
+      return count;
+    }),
+    deleteOneForCustomer: vi.fn(async (userId, id) => {
+      const idx = notifications.findIndex((n) => n.id === id && n.audience === 'user' && n.userId === userId);
+      if (idx === -1) return 0;
+      notifications.splice(idx, 1);
+      return 1;
+    }),
+    deleteAllForCustomer: vi.fn(async (userId, category) => {
+      let deleted = 0;
+      for (let i = notifications.length - 1; i >= 0; i--) {
+        const n = notifications[i];
+        const matchCat =
+          category === 'all' ||
+          (category === 'orders' && n.category === 'orders') ||
+          (category === 'news' && n.category === 'system');
+        if (n.audience === 'user' && n.userId === userId && matchCat) {
+          notifications.splice(i, 1);
+          deleted++;
+        }
+      }
+      return deleted;
+    }),
     claimPendingMessages: vi.fn(async (limit) => {
       const claimed: OutboundMessage[] = [];
       for (const m of outbox) {
@@ -169,10 +218,11 @@ describe('NotificationService', () => {
     const staffA = randomUUID();
     const staffB = randomUUID();
 
-    // Duplicate calls create only 1 staff alert + 1 SMS outbox row
+    // Duplicate calls create only 1 staff alert + 1 customer alert + 1 SMS outbox row
     await h.service.notifyNewOrder(h.orderCtx.id);
     await h.service.notifyNewOrder(h.orderCtx.id);
-    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications.filter((n) => n.audience === 'staff')).toHaveLength(1);
+    expect(h.notifications.filter((n) => n.audience === 'user' && n.userId === h.orderCtx.userId)).toHaveLength(1);
     expect(h.outbox).toHaveLength(1);
     expect(h.outbox[0].channel).toBe('sms');
 
@@ -180,19 +230,20 @@ describe('NotificationService', () => {
     const ts = new Date('2026-12-24T05:10:00Z');
     await h.service.notifyLowStockIfNeeded('var-1', ts);
     await h.service.notifyLowStockIfNeeded('var-1', ts);
-    expect(h.notifications).toHaveLength(2);
+    expect(h.notifications.filter((n) => n.audience === 'staff')).toHaveLength(2);
 
     // Exchange alert
     await h.service.notifyExchangeRequest('ex-1');
-    expect(h.notifications).toHaveLength(3);
+    expect(h.notifications.filter((n) => n.audience === 'staff')).toHaveLength(3);
 
     // Per-user read state isolation
-    await h.service.markRead(staffA, h.notifications[0].id);
+    const staffOrderAlert = h.notifications.find((n) => n.audience === 'staff' && n.type === 'NEW_ORDER')!;
+    await h.service.markRead(staffA, staffOrderAlert.id);
     const listA = await h.service.listAdminNotifications(staffA, { page: 1, limit: 10 });
     const listB = await h.service.listAdminNotifications(staffB, { page: 1, limit: 10 });
-    expect(listA.items.find((x) => x.id === h.notifications[0].id)?.read).toBe(true);
-    expect(listB.items.find((x) => x.id === h.notifications[0].id)?.read).toBe(false);
-    expect(listA.items[0].meta).toEqual({
+    expect(listA.items.find((x) => x.id === staffOrderAlert.id)?.read).toBe(true);
+    expect(listB.items.find((x) => x.id === staffOrderAlert.id)?.read).toBe(false);
+    expect(listA.items.find((x) => x.id === staffOrderAlert.id)?.meta).toEqual({
       orderId: h.orderCtx.id,
       orderNumber: h.orderCtx.number,
     });
@@ -303,5 +354,57 @@ describe('NotificationService', () => {
     expect(r2.failed).toBe(1);
     const shippedPush = h.outbox.find((m) => m.dedupeKey?.includes('shipped:push'));
     expect(shippedPush?.status).toBe('failed');
+  });
+
+  it('creates deduped customer in-app notifications without fake phone numbers and enforces user scoping', async () => {
+    const h = createHarness();
+    const otherUser = randomUUID();
+
+    await h.service.notifyNewOrder(h.orderCtx.id);
+    await h.service.notifyOrderStatusChanged(h.orderCtx.id, 'accepted', [], {
+      deliveryDateTime: '2027-01-05T10:30:00.000Z',
+      adminContactPhone: null,
+    });
+    await h.service.notifyOrderStatusChanged(h.orderCtx.id, 'accepted', [], {
+      deliveryDateTime: '2027-01-05T10:30:00.000Z',
+      adminContactPhone: '+919876500001',
+    });
+    await h.service.notifyOrderStatusChanged(h.orderCtx.id, 'packed');
+    await h.service.notifyOrderStatusChanged(h.orderCtx.id, 'rejected', [], { reason: 'Out of stock' });
+    await h.service.notifyOrderStatusChanged(h.orderCtx.id, 'cancelled', [], { reason: 'Changed mind' });
+
+    const custList = await h.service.listCustomerNotifications(h.orderCtx.userId, {
+      page: 1,
+      limit: 20,
+      category: 'all',
+    });
+    expect(custList.total).toBe(5);
+    expect(custList.items.every((n) => n.href === `/orders/${h.orderCtx.id}`)).toBe(true);
+    const accepted = custList.items.find((n) => n.type === 'order_confirmed');
+    expect(accepted?.message).not.toContain('00000');
+    expect(accepted?.message).not.toContain('Shop contact:');
+    expect(custList.items.find((n) => n.type === 'order_packed')?.statusLabel).toBe('Packed');
+    expect(custList.items.find((n) => n.type === 'order_rejected')?.message).toContain('Out of stock');
+    expect(custList.items.find((n) => n.type === 'order_cancelled')?.message).toContain('Changed mind');
+
+    // Other user sees nothing and cannot read/delete
+    const otherList = await h.service.listCustomerNotifications(otherUser, {
+      page: 1,
+      limit: 20,
+      category: 'all',
+    });
+    expect(otherList.total).toBe(0);
+    await expect(h.service.markCustomerRead(otherUser, accepted!.id)).rejects.toThrow('Notification not found');
+    await expect(h.service.deleteCustomerNotification(otherUser, accepted!.id)).rejects.toThrow('Notification not found');
+
+    // Owner marks one read, marks rest read, deletes one, then deletes news (0), then orders
+    await h.service.markCustomerRead(h.orderCtx.userId, accepted!.id);
+    expect((await h.service.markAllCustomerRead(h.orderCtx.userId)).marked).toBe(4);
+    await h.service.deleteCustomerNotification(h.orderCtx.userId, accepted!.id);
+    expect((await h.service.deleteAllCustomerNotifications(h.orderCtx.userId, 'news')).deleted).toBe(0);
+    expect((await h.service.deleteAllCustomerNotifications(h.orderCtx.userId, 'orders')).deleted).toBe(4);
+
+    // Staff notification remained completely untouched
+    expect(h.notifications.filter((n) => n.audience === 'staff')).toHaveLength(1);
   });
 });

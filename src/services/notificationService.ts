@@ -10,7 +10,11 @@ import {
 } from './notificationSender';
 import type { DeviceStore } from '../repositories/DeviceRepository';
 import type { PushSender } from './pushSender';
-import type { NotificationListQuery } from '../validators/notification.schema';
+import type {
+  CustomerNotificationCategory,
+  CustomerNotificationListQuery,
+  NotificationListQuery,
+} from '../validators/notification.schema';
 import { AppError } from '../utils/AppError';
 import { buildPagination } from '../utils/pagination';
 import { paiseToRupees } from '../utils/money';
@@ -28,6 +32,20 @@ export interface NotificationDto {
   body: string;
   tags: string[];
   meta: Record<string, unknown> | null;
+}
+
+export interface CustomerNotificationDto {
+  id: string;
+  category: 'orders' | 'news';
+  type: string;
+  statusLabel: string;
+  read: boolean;
+  group: 'today' | 'yesterday' | 'earlier';
+  title: string;
+  message: string;
+  time: string;
+  href: string;
+  orderId: string | null;
 }
 
 export interface OrderStatusNotificationExtra {
@@ -94,6 +112,164 @@ function toNotificationDto(row: NotificationWithRead, now: Date): NotificationDt
   };
 }
 
+const IST_DELIVERY_FORMAT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  weekday: 'short',
+  day: 'numeric',
+  month: 'short',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
+function formatCustomerDeliveryTime(iso?: string | null): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return IST_DELIVERY_FORMAT.format(d);
+}
+
+function sanitizeRelativeHref(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return fallback;
+  return trimmed;
+}
+
+const DEFAULT_STATUS_LABELS: Record<string, string> = {
+  order_placed: 'Placed',
+  order_confirmed: 'Accepted',
+  order_rejected: 'Rejected',
+  order_packed: 'Packed',
+  order_shipped: 'Shipped',
+  order_out_for_delivery: 'Out for delivery',
+  order_delivered: 'Delivered',
+  order_cancelled: 'Cancelled',
+  new_school: "What's new",
+  new_uniforms: 'New items',
+};
+
+function toCustomerNotificationDto(row: NotificationWithRead, now: Date): CustomerNotificationDto {
+  const metaObj =
+    row.meta && typeof row.meta === 'object' && !Array.isArray(row.meta)
+      ? (row.meta as Record<string, unknown>)
+      : {};
+  const orderId = typeof metaObj.orderId === 'string' ? metaObj.orderId : null;
+  const fallbackHref = orderId ? `/orders/${orderId}` : row.category === 'orders' ? '/orders' : '/shop';
+  const statusLabel =
+    typeof metaObj.statusLabel === 'string' && metaObj.statusLabel.trim()
+      ? metaObj.statusLabel.trim()
+      : DEFAULT_STATUS_LABELS[row.type] ?? (row.category === 'orders' ? 'Order update' : "What's new");
+
+  return {
+    id: row.id,
+    category: row.category === 'orders' ? 'orders' : 'news',
+    type: row.type,
+    statusLabel,
+    read: row.reads.length > 0,
+    group: classifyIstGroup(row.createdAt, now).toLowerCase() as 'today' | 'yesterday' | 'earlier',
+    title: row.title,
+    message: row.body,
+    time: row.createdAt.toISOString(),
+    href: sanitizeRelativeHref(metaObj.href, fallbackHref),
+    orderId,
+  };
+}
+
+function buildCustomerOrderNotification(
+  orderNumber: string,
+  status: string,
+  extra?: OrderStatusNotificationExtra
+): {
+  type: string;
+  title: string;
+  body: string;
+  icon: string;
+  iconType: 'info' | 'warning' | 'success' | 'error';
+  statusLabel: string;
+} | null {
+  switch (status) {
+    case 'accepted': {
+      const delivery = formatCustomerDeliveryTime(extra?.deliveryDateTime);
+      const contact = extra?.adminContactPhone?.trim() || null;
+      const parts = [`Your order #${orderNumber} has been accepted.`];
+      if (delivery) parts.push(`Delivery: ${delivery}.`);
+      if (contact) parts.push(`Shop contact: ${contact}.`);
+      return {
+        type: 'order_confirmed',
+        title: 'Order Accepted',
+        body: parts.join(' '),
+        icon: 'check-circle',
+        iconType: 'success',
+        statusLabel: 'Accepted',
+      };
+    }
+    case 'rejected': {
+      const reason = extra?.reason?.trim();
+      return {
+        type: 'order_rejected',
+        title: 'Order Rejected',
+        body: reason
+          ? `Order #${orderNumber} could not be accepted. Reason: ${reason}`
+          : `Order #${orderNumber} could not be accepted.`,
+        icon: 'x-circle',
+        iconType: 'error',
+        statusLabel: 'Rejected',
+      };
+    }
+    case 'packed':
+      return {
+        type: 'order_packed',
+        title: 'Order Packed',
+        body: `Order #${orderNumber} has been packed and is ready for dispatch.`,
+        icon: 'box',
+        iconType: 'warning',
+        statusLabel: 'Packed',
+      };
+    case 'shipped':
+      return {
+        type: 'order_shipped',
+        title: 'Order Shipped',
+        body: `Order #${orderNumber} has been shipped and is on the way.`,
+        icon: 'truck',
+        iconType: 'warning',
+        statusLabel: 'Shipped',
+      };
+    case 'out-for-delivery':
+      return {
+        type: 'order_out_for_delivery',
+        title: 'Out for Delivery',
+        body: `Order #${orderNumber} is out for delivery.`,
+        icon: 'truck',
+        iconType: 'info',
+        statusLabel: 'Out for delivery',
+      };
+    case 'delivered':
+      return {
+        type: 'order_delivered',
+        title: 'Order Delivered',
+        body: `Order #${orderNumber} has been delivered.`,
+        icon: 'check-circle',
+        iconType: 'success',
+        statusLabel: 'Delivered',
+      };
+    case 'cancelled': {
+      const reason = extra?.reason?.trim();
+      return {
+        type: 'order_cancelled',
+        title: 'Order Cancelled',
+        body: reason
+          ? `Order #${orderNumber} was cancelled. Reason: ${reason}`
+          : `Order #${orderNumber} was cancelled.`,
+        icon: 'ban',
+        iconType: 'info',
+        statusLabel: 'Cancelled',
+      };
+    }
+    default:
+      return null;
+  }
+}
+
 function hourBucket(date: Date): string {
   return date.toISOString().slice(0, 13); // YYYY-MM-DDTHH
 }
@@ -143,6 +319,57 @@ export class NotificationService implements EventNotifier {
     return { marked };
   }
 
+  async listCustomerNotifications(
+    userId: string,
+    query: CustomerNotificationListQuery,
+    now: Date = new Date()
+  ): Promise<{ items: CustomerNotificationDto[]; total: number }> {
+    const pg = buildPagination(query.page, query.limit);
+    const category = query.category ?? 'all';
+    const { items, total } = await this.store.listVisibleForCustomer(
+      userId,
+      category,
+      pg.skip,
+      pg.limit
+    );
+    return {
+      items: items.map((n) => toCustomerNotificationDto(n, now)),
+      total,
+    };
+  }
+
+  async markCustomerRead(
+    userId: string,
+    notificationId: string
+  ): Promise<{ id: string; read: true }> {
+    const exists = await this.store.findVisibleNotificationForCustomer(userId, notificationId);
+    if (!exists) {
+      throw new AppError(404, 'NOT_FOUND', 'Notification not found');
+    }
+    await this.store.markOneRead(notificationId, userId);
+    return { id: notificationId, read: true };
+  }
+
+  async markAllCustomerRead(userId: string): Promise<{ marked: number }> {
+    const marked = await this.store.markAllReadForCustomer(userId);
+    return { marked };
+  }
+
+  async deleteCustomerNotification(userId: string, notificationId: string): Promise<void> {
+    const deleted = await this.store.deleteOneForCustomer(userId, notificationId);
+    if (deleted === 0) {
+      throw new AppError(404, 'NOT_FOUND', 'Notification not found');
+    }
+  }
+
+  async deleteAllCustomerNotifications(
+    userId: string,
+    category: CustomerNotificationCategory = 'all'
+  ): Promise<{ deleted: number }> {
+    const deleted = await this.store.deleteAllForCustomer(userId, category);
+    return { deleted };
+  }
+
   async notifyNewOrder(orderId: string): Promise<void> {
     const ctx = await this.store.findOrderContext(orderId);
     if (!ctx) return;
@@ -159,6 +386,25 @@ export class NotificationService implements EventNotifier {
       tags: ['New order', ctx.schoolShort],
       meta: { orderId: ctx.id, orderNumber: ctx.number },
       dedupeKey: `new_order:${ctx.id}`,
+    });
+
+    await this.store.createNotificationIfNew({
+      audience: 'user',
+      userId: ctx.userId,
+      category: 'orders',
+      type: 'order_placed',
+      title: 'Order Placed',
+      body: `We received order #${ctx.number} for Rs. ${amountRs} and will confirm it soon.`,
+      icon: 'package',
+      iconType: 'info',
+      tags: ['Placed', ctx.number],
+      meta: {
+        orderId: ctx.id,
+        orderNumber: ctx.number,
+        statusLabel: 'Placed',
+        href: `/orders/${ctx.id}`,
+      },
+      dedupeKey: `user_order_placed:${ctx.id}`,
     });
 
     await this.enqueueCustomerMessage(ctx, 'order_placed', `order_placed:${ctx.id}`);
@@ -190,16 +436,39 @@ export class NotificationService implements EventNotifier {
     extra?: OrderStatusNotificationExtra
   ): Promise<void> {
     const ctx = await this.store.findOrderContext(orderId);
-    if (
-      ctx &&
-      ['accepted', 'rejected', 'shipped', 'out-for-delivery', 'delivered', 'cancelled'].includes(status)
-    ) {
-      await this.enqueueCustomerMessage(
-        ctx,
-        `order_${status.replace(/-/g, '_')}`,
-        `order_status:${ctx.id}:${status}`,
-        extra
-      );
+    if (ctx) {
+      const inApp = buildCustomerOrderNotification(ctx.number, status, extra);
+      if (inApp) {
+        await this.store.createNotificationIfNew({
+          audience: 'user',
+          userId: ctx.userId,
+          category: 'orders',
+          type: inApp.type,
+          title: inApp.title,
+          body: inApp.body,
+          icon: inApp.icon,
+          iconType: inApp.iconType,
+          tags: [inApp.statusLabel, ctx.number],
+          meta: {
+            orderId: ctx.id,
+            orderNumber: ctx.number,
+            statusLabel: inApp.statusLabel,
+            href: `/orders/${ctx.id}`,
+          },
+          dedupeKey: `user_order_status:${ctx.id}:${status}`,
+        });
+      }
+
+      if (
+        ['accepted', 'rejected', 'shipped', 'out-for-delivery', 'delivered', 'cancelled'].includes(status)
+      ) {
+        await this.enqueueCustomerMessage(
+          ctx,
+          `order_${status.replace(/-/g, '_')}`,
+          `order_status:${ctx.id}:${status}`,
+          extra
+        );
+      }
     }
 
     if (status === 'shipped' && variantIds.length > 0) {

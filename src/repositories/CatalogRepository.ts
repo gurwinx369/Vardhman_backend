@@ -91,6 +91,8 @@ export interface ProductUpdateData {
 
 export interface CategoryWithMinPrice extends Category {
   minPricePaise: number | null;
+  productCount: number;
+  imageUrl: string | null;
 }
 
 export interface CatalogStore {
@@ -133,23 +135,43 @@ export class CatalogRepository implements CatalogStore {
       orderBy: [{ sortOrder: 'asc' }, { label: 'asc' }],
     });
 
-    const minPrices = await this.prisma.productVariant.groupBy({
-      by: ['productId'],
-      where: { product: publicVisibilityWhere() },
-      _min: { price: true },
+    const visibleProducts = await this.prisma.product.findMany({
+      where: publicVisibilityWhere(),
+      orderBy: [{ createdAt: 'desc' }, { name: 'asc' }],
+      select: {
+        id: true,
+        categoryId: true,
+        images: {
+          orderBy: { sortOrder: 'asc' },
+          take: 1,
+          select: { url: true },
+        },
+      },
     });
 
-    const productIds = minPrices.map((m) => m.productId);
-    const productCategories =
-      productIds.length > 0
-        ? await this.prisma.product.findMany({
-            where: { id: { in: productIds } },
-            select: { id: true, categoryId: true },
+    const catByProd = new Map<string, string>();
+    const countByCat = new Map<string, number>();
+    const imageByCat = new Map<string, string>();
+
+    for (const p of visibleProducts) {
+      catByProd.set(p.id, p.categoryId);
+      countByCat.set(p.categoryId, (countByCat.get(p.categoryId) ?? 0) + 1);
+      const firstUrl = p.images[0]?.url?.trim();
+      if (firstUrl && !imageByCat.has(p.categoryId)) {
+        imageByCat.set(p.categoryId, firstUrl);
+      }
+    }
+
+    const minPrices =
+      visibleProducts.length > 0
+        ? await this.prisma.productVariant.groupBy({
+            by: ['productId'],
+            where: { productId: { in: visibleProducts.map((p) => p.id) } },
+            _min: { price: true },
           })
         : [];
-    const catByProd = new Map(productCategories.map((p) => [p.id, p.categoryId]));
-    const minByCat = new Map<string, number>();
 
+    const minByCat = new Map<string, number>();
     for (const row of minPrices) {
       const catId = catByProd.get(row.productId);
       const val = row._min.price;
@@ -161,6 +183,8 @@ export class CatalogRepository implements CatalogStore {
     return categories.map((c) => ({
       ...c,
       minPricePaise: minByCat.get(c.id) ?? null,
+      productCount: countByCat.get(c.id) ?? 0,
+      imageUrl: imageByCat.get(c.id) ?? null,
     }));
   }
 

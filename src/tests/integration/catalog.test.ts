@@ -48,8 +48,15 @@ function makeCatalogApp() {
   const store: CatalogStore = {
     listCategoriesWithMinPrice: async () =>
       categories.map((c) => {
-        const prices = products.filter((p) => p.categoryId === c.id && isPub(p)).flatMap((p) => p.variants.map((v) => v.price));
-        return { ...c, minPricePaise: prices.length ? Math.min(...prices) : null };
+        const pub = products.filter((p) => p.categoryId === c.id && isPub(p));
+        const prices = pub.flatMap((p) => p.variants.map((v) => v.price));
+        const firstImg = pub.flatMap((p) => p.images)[0]?.url ?? null;
+        return {
+          ...c,
+          minPricePaise: prices.length ? Math.min(...prices) : null,
+          productCount: pub.length,
+          imageUrl: firstImg,
+        };
       }),
     listCategories: async () => [...categories],
     findCategoryBySlug: async (slug) => categories.find((c) => c.slug === slug) ?? null,
@@ -175,7 +182,11 @@ describe('Module 5 Catalog HTTP integration', () => {
 
     const cats = await request(app).get('/api/v1/categories');
     expect(cats.status).toBe(200);
-    expect(cats.body[0].minPrice).toBe(449);
+    expect(cats.body[0]).toMatchObject({
+      minPrice: 449,
+      productCount: 1,
+      image: 'https://cdn.test/products/shirt.jpg',
+    });
 
     // Partial PATCH to draft hides it from public
     const patch = await request(app)

@@ -28,7 +28,10 @@ import {
   createAdminAfterSaleRoutes,
   createCustomerAfterSaleRoutes,
 } from './afterSaleRoutes';
-import { createAdminNotificationRoutes } from './notificationRoutes';
+import {
+  createAdminNotificationRoutes,
+  createCustomerNotificationRoutes,
+} from './notificationRoutes';
 import { createDashboardRoutes } from './dashboardRoutes';
 import { createAdminStaffRoutes } from './staffRoutes';
 import { createAdminPincodeRoutes, createPublicPincodeRoutes } from './pincodeRoutes';
@@ -188,6 +191,10 @@ export function createApiRouter(deps: RouteDependencies): Router {
   }
 
   if (deps.notificationController && deps.authMiddleware) {
+    router.use(
+      '/user/notifications',
+      createCustomerNotificationRoutes(deps.notificationController, deps.authMiddleware)
+    );
     router.use(
       '/admin/notifications',
       createAdminNotificationRoutes(deps.notificationController, deps.authMiddleware)

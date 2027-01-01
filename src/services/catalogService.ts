@@ -29,6 +29,17 @@ export interface PublicCategoryDto {
   label: string;
   sortOrder: number;
   minPrice: number | null;
+  productCount: number;
+  image: string | null;
+}
+
+function sanitizePublicImageUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/api/v1/')) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return null;
 }
 
 export class CatalogService {
@@ -47,6 +58,8 @@ export class CatalogService {
       label: c.label,
       sortOrder: c.sortOrder,
       minPrice: c.minPricePaise !== null ? paiseToRupees(c.minPricePaise) : null,
+      productCount: c.productCount,
+      image: sanitizePublicImageUrl(c.imageUrl),
     }));
   }
 

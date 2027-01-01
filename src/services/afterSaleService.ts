@@ -115,7 +115,8 @@ export class AfterSaleService {
     private readonly store: AfterSaleStore,
     private readonly gateway: Pick<PaymentGatewayProvider, 'initiateRefund'>,
     private readonly seller: SellerInvoiceConfig,
-    private readonly notifier?: Pick<EventNotifier, 'notifyExchangeRequest'>,
+    private readonly notifier?: Pick<EventNotifier, 'notifyExchangeRequest'> &
+      Partial<Pick<EventNotifier, 'notifyOrderStatusChanged'>>,
     private readonly auditLogger?: AuditLogger
   ) {}
 
@@ -143,6 +144,16 @@ export class AfterSaleService {
       reason: input.reason,
       items: order.items.map((it) => ({ variantId: it.variantId, qty: it.qty })),
     });
+
+    if (this.notifier?.notifyOrderStatusChanged) {
+      await this.notifier
+        .notifyOrderStatusChanged(cancelled.id, 'cancelled', [], { reason: input.reason })
+        .catch((err) => {
+          Sentry.captureException(err, {
+            extra: { orderId: cancelled.id, hook: 'notifyOrderCancelled' },
+          });
+        });
+    }
 
     return {
       id: cancelled.id,

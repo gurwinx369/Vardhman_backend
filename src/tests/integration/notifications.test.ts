@@ -18,9 +18,13 @@ const silentLogger = pino({ level: 'silent' });
 
 function makeNotificationsApp() {
   const secret = 'a'.repeat(40);
-  const users: Record<'customer' | 'staffA' | 'staffB', User> = {
+  const users: Record<'customer' | 'customerB' | 'staffA' | 'staffB', User> = {
     customer: {
       id: randomUUID(), name: 'Cust', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543210', email: null,
+      role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
+    },
+    customerB: {
+      id: randomUUID(), name: 'Cust B', username: null, googleSub: null, emailVerifiedAt: null, phone: '+919876543211', email: null,
       role: 'customer', passwordHash: null, active: true, createdAt: new Date(), updatedAt: new Date(),
     },
     staffA: {
@@ -64,6 +68,51 @@ function makeNotificationsApp() {
       dedupeKey: null,
       createdAt: new Date(),
     },
+    {
+      id: randomUUID(),
+      audience: 'user',
+      userId: users.customer.id,
+      category: 'orders',
+      type: 'order_confirmed',
+      title: 'Order Accepted',
+      body: 'Your order #VU-1001 has been accepted.',
+      icon: 'check-circle',
+      iconType: 'success',
+      tags: ['Accepted', 'VU-1001'],
+      meta: { orderId: 'ord-1001', orderNumber: 'VU-1001', statusLabel: 'Accepted', href: '/orders/ord-1001' },
+      dedupeKey: null,
+      createdAt: new Date(),
+    },
+    {
+      id: randomUUID(),
+      audience: 'user',
+      userId: users.customer.id,
+      category: 'system',
+      type: 'new_school',
+      title: 'New School Added',
+      body: 'Uniforms for DPS are available.',
+      icon: 'sparkles',
+      iconType: 'info',
+      tags: ["What's new"],
+      meta: { statusLabel: "What's new", href: '/schools' },
+      dedupeKey: null,
+      createdAt: new Date(),
+    },
+    {
+      id: randomUUID(),
+      audience: 'user',
+      userId: users.customerB.id,
+      category: 'orders',
+      type: 'order_placed',
+      title: 'Order Placed',
+      body: 'Customer B secret order.',
+      icon: 'package',
+      iconType: 'info',
+      tags: ['Placed'],
+      meta: { orderId: 'ord-b', statusLabel: 'Placed', href: '/orders/ord-b' },
+      dedupeKey: null,
+      createdAt: new Date(),
+    },
   ];
   const reads = new Set<string>();
 
@@ -88,12 +137,60 @@ function makeNotificationsApp() {
     markAllRead: async (userId) => {
       let c = 0;
       for (const n of notifications) {
-        if (!reads.has(`${n.id}:${userId}`)) {
+        if ((n.audience === 'staff' || n.userId === userId) && !reads.has(`${n.id}:${userId}`)) {
           reads.add(`${n.id}:${userId}`);
           c++;
         }
       }
       return c;
+    },
+    listVisibleForCustomer: async (userId, category, skip, take) => {
+      const visible = notifications.filter((n) => {
+        if (n.audience !== 'user' || n.userId !== userId) return false;
+        if (category === 'orders') return n.category === 'orders';
+        if (category === 'news') return n.category === 'system';
+        return true;
+      });
+      return {
+        total: visible.length,
+        items: visible.slice(skip, skip + take).map((n) => ({
+          ...n,
+          reads: reads.has(`${n.id}:${userId}`) ? [{ userId }] : [],
+        })),
+      };
+    },
+    findVisibleNotificationForCustomer: async (userId, id) =>
+      notifications.find((n) => n.id === id && n.audience === 'user' && n.userId === userId) ?? null,
+    markAllReadForCustomer: async (userId) => {
+      let c = 0;
+      for (const n of notifications) {
+        if (n.audience === 'user' && n.userId === userId && !reads.has(`${n.id}:${userId}`)) {
+          reads.add(`${n.id}:${userId}`);
+          c++;
+        }
+      }
+      return c;
+    },
+    deleteOneForCustomer: async (userId, id) => {
+      const idx = notifications.findIndex((n) => n.id === id && n.audience === 'user' && n.userId === userId);
+      if (idx === -1) return 0;
+      notifications.splice(idx, 1);
+      return 1;
+    },
+    deleteAllForCustomer: async (userId, category) => {
+      let deleted = 0;
+      for (let i = notifications.length - 1; i >= 0; i--) {
+        const n = notifications[i];
+        const matchCat =
+          category === 'all' ||
+          (category === 'orders' && n.category === 'orders') ||
+          (category === 'news' && n.category === 'system');
+        if (n.audience === 'user' && n.userId === userId && matchCat) {
+          notifications.splice(i, 1);
+          deleted++;
+        }
+      }
+      return deleted;
     },
     claimPendingMessages: async () => [],
     markMessageSent: async () => undefined,
@@ -128,8 +225,11 @@ function makeNotificationsApp() {
     app,
     notifications,
     tokCust: signAccessToken(users.customer.id, 'customer', secret, 900),
+    tokCustB: signAccessToken(users.customerB.id, 'customer', secret, 900),
     tokStaffA: signAccessToken(users.staffA.id, 'staff', secret, 900),
     tokStaffB: signAccessToken(users.staffB.id, 'staff', secret, 900),
+    custId: users.customer.id,
+    custBId: users.customerB.id,
   };
 }
 
@@ -192,5 +292,71 @@ describe('Module 12 Notifications HTTP integration', () => {
     // Staff B still unread
     const listB3 = await request(app).get('/api/v1/admin/notifications').set('Authorization', authB);
     expect(listB3.body.map((n: { read: boolean }) => n.read)).toEqual([false, false]);
+  });
+
+  it('serves /api/v1/user/notifications with strict ownership, IDOR 404, staff isolation, and category filters', async () => {
+    const { app, notifications, tokCust, tokCustB, custId, custBId } = makeNotificationsApp();
+    const authA = `Bearer ${tokCust}`;
+    const authB = `Bearer ${tokCustB}`;
+
+    const staffNotif = notifications.find((n) => n.audience === 'staff')!;
+    const custAOrderNotif = notifications.find((n) => n.userId === custId && n.category === 'orders')!;
+    const custBNotif = notifications.find((n) => n.userId === custBId)!;
+
+    // Unauthenticated rejected
+    expect((await request(app).get('/api/v1/user/notifications')).status).toBe(401);
+    expect((await request(app).delete(`/api/v1/user/notifications/${custAOrderNotif.id}`)).status).toBe(401);
+
+    // Invalid category / UUID rejected
+    expect((await request(app).get('/api/v1/user/notifications?category=bogus').set('Authorization', authA)).status).toBe(400);
+    expect((await request(app).delete('/api/v1/user/notifications/not-a-uuid').set('Authorization', authA)).status).toBe(400);
+
+    // Customer A sees ONLY their 2 rows (not staff, not Customer B)
+    const listAll = await request(app).get('/api/v1/user/notifications').set('Authorization', authA);
+    expect(listAll.status).toBe(200);
+    expect(listAll.headers['x-total-count']).toBe('2');
+    expect(listAll.body).toHaveLength(2);
+    expect(listAll.body.some((n: { id: string }) => n.id === staffNotif.id)).toBe(false);
+    expect(listAll.body.some((n: { id: string }) => n.id === custBNotif.id)).toBe(false);
+
+    // Category filter: orders vs news
+    const ordersRes = await request(app).get('/api/v1/user/notifications?category=orders').set('Authorization', authA);
+    expect(ordersRes.body).toHaveLength(1);
+    expect(ordersRes.body[0]).toMatchObject({
+      id: custAOrderNotif.id,
+      category: 'orders',
+      type: 'order_confirmed',
+      statusLabel: 'Accepted',
+      group: 'today',
+      href: '/orders/ord-1001',
+    });
+
+    const newsRes = await request(app).get('/api/v1/user/notifications?category=news').set('Authorization', authA);
+    expect(newsRes.body).toHaveLength(1);
+    expect(newsRes.body[0].category).toBe('news');
+
+    // IDOR & staff isolation -> 404
+    expect((await request(app).post(`/api/v1/user/notifications/${custBNotif.id}/read`).set('Authorization', authA)).status).toBe(404);
+    expect((await request(app).delete(`/api/v1/user/notifications/${custBNotif.id}`).set('Authorization', authA)).status).toBe(404);
+    expect((await request(app).post(`/api/v1/user/notifications/${staffNotif.id}/read`).set('Authorization', authA)).status).toBe(404);
+    expect((await request(app).delete(`/api/v1/user/notifications/${staffNotif.id}`).set('Authorization', authA)).status).toBe(404);
+
+    // Owner marks one read, then mark-all-read
+    expect((await request(app).post(`/api/v1/user/notifications/${custAOrderNotif.id}/read`).set('Authorization', authA)).status).toBe(200);
+    const markAll = await request(app).post('/api/v1/user/notifications/mark-all-read').set('Authorization', authA);
+    expect(markAll.status).toBe(200);
+    expect(markAll.body).toEqual({ marked: 1 });
+
+    // Owner deletes one -> 204
+    expect((await request(app).delete(`/api/v1/user/notifications/${custAOrderNotif.id}`).set('Authorization', authA)).status).toBe(204);
+    expect((await request(app).delete(`/api/v1/user/notifications/${custAOrderNotif.id}`).set('Authorization', authA)).status).toBe(404);
+
+    // Delete remaining news tab -> 1 deleted, staff & Customer B untouched
+    const delNews = await request(app).delete('/api/v1/user/notifications?category=news').set('Authorization', authA);
+    expect(delNews.status).toBe(200);
+    expect(delNews.body).toEqual({ deleted: 1 });
+
+    expect((await request(app).get('/api/v1/user/notifications').set('Authorization', authB)).body).toHaveLength(1);
+    expect(notifications.filter((n) => n.audience === 'staff')).toHaveLength(2);
   });
 });

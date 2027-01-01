@@ -33,10 +33,15 @@ function createHarness() {
   const store: CatalogStore = {
     async listCategoriesWithMinPrice() {
       return categories.map((c) => {
-        const prices = products
-          .filter((p) => p.categoryId === c.id && isPublic(p))
-          .flatMap((p) => p.variants.map((v) => v.price));
-        return { ...c, minPricePaise: prices.length ? Math.min(...prices) : null };
+        const pubProducts = products.filter((p) => p.categoryId === c.id && isPublic(p));
+        const prices = pubProducts.flatMap((p) => p.variants.map((v) => v.price));
+        const firstImg = pubProducts.flatMap((p) => p.images)[0]?.url ?? null;
+        return {
+          ...c,
+          minPricePaise: prices.length ? Math.min(...prices) : null,
+          productCount: pubProducts.length,
+          imageUrl: firstImg,
+        };
       });
     },
     async listCategories() { return [...categories]; },
@@ -150,8 +155,16 @@ describe('CatalogService & money helpers', () => {
     expect(h.cacheRevalidator.revalidate).toHaveBeenCalled();
 
     const cats = await h.service.listPublicCategories();
-    expect(cats.find((c) => c.slug === 'shirts')?.minPrice).toBe(449);
-    expect(cats.find((c) => c.slug === 'trousers')?.minPrice).toBeNull();
+    expect(cats.find((c) => c.slug === 'shirts')).toMatchObject({
+      minPrice: 449,
+      productCount: 1,
+      image: 'https://cdn.test/products/shirt.jpg',
+    });
+    expect(cats.find((c) => c.slug === 'trousers')).toMatchObject({
+      minPrice: null,
+      productCount: 0,
+      image: null,
+    });
   });
 
   it('hides draft products and products under hidden schools from public routes', async () => {
@@ -176,6 +189,12 @@ describe('CatalogService & money helpers', () => {
     });
 
     expect((await h.service.listPublicProducts({ page: 1, limit: 20 })).total).toBe(0);
+    const cats = await h.service.listPublicCategories();
+    expect(cats.find((c) => c.slug === 'shirts')).toMatchObject({
+      minPrice: null,
+      productCount: 0,
+      image: null,
+    });
     await expect(h.service.getPublicProductById(draft.id)).rejects.toMatchObject({ statusCode: 404 });
     await expect(h.service.getPublicProductById(underHidden.id)).rejects.toMatchObject({ statusCode: 404 });
     expect((await h.service.listAdminProducts({ page: 1, limit: 20 })).total).toBe(2);

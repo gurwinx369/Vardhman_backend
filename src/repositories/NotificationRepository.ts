@@ -75,6 +75,22 @@ export interface NotificationStore {
   findVisibleNotificationForStaff(userId: string, notificationId: string): Promise<Notification | null>;
   markOneRead(notificationId: string, userId: string): Promise<void>;
   markAllRead(userId: string): Promise<number>;
+  listVisibleForCustomer(
+    userId: string,
+    category: 'all' | 'orders' | 'news',
+    skip: number,
+    take: number
+  ): Promise<{ items: NotificationWithRead[]; total: number }>;
+  findVisibleNotificationForCustomer(
+    userId: string,
+    notificationId: string
+  ): Promise<Notification | null>;
+  markAllReadForCustomer(userId: string): Promise<number>;
+  deleteOneForCustomer(userId: string, notificationId: string): Promise<number>;
+  deleteAllForCustomer(
+    userId: string,
+    category: 'all' | 'orders' | 'news'
+  ): Promise<number>;
   claimPendingMessages(limit: number): Promise<OutboundMessage[]>;
   markMessageSent(id: string): Promise<void>;
   markMessageFailed(input: {
@@ -195,6 +211,98 @@ export class NotificationRepository implements NotificationStore {
     const result = await this.prisma.notificationRead.createMany({
       data: unread.map((n) => ({ notificationId: n.id, userId })),
       skipDuplicates: true,
+    });
+    return result.count;
+  }
+
+  private buildCustomerWhere(
+    userId: string,
+    category: 'all' | 'orders' | 'news'
+  ): Prisma.NotificationWhereInput {
+    return {
+      audience: 'user',
+      userId,
+      ...(category === 'orders'
+        ? { category: 'orders' as const }
+        : category === 'news'
+        ? { category: 'system' as const }
+        : {}),
+    };
+  }
+
+  async listVisibleForCustomer(
+    userId: string,
+    category: 'all' | 'orders' | 'news',
+    skip: number,
+    take: number
+  ): Promise<{ items: NotificationWithRead[]; total: number }> {
+    const where = this.buildCustomerWhere(userId, category);
+    const [items, total] = await this.prisma.$transaction([
+      this.prisma.notification.findMany({
+        where,
+        include: {
+          reads: {
+            where: { userId },
+            select: { userId: true },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take,
+      }),
+      this.prisma.notification.count({ where }),
+    ]);
+    return { items, total };
+  }
+
+  findVisibleNotificationForCustomer(
+    userId: string,
+    notificationId: string
+  ): Promise<Notification | null> {
+    return this.prisma.notification.findFirst({
+      where: {
+        id: notificationId,
+        audience: 'user',
+        userId,
+      },
+    });
+  }
+
+  async markAllReadForCustomer(userId: string): Promise<number> {
+    const unread = await this.prisma.notification.findMany({
+      where: {
+        audience: 'user',
+        userId,
+        reads: { none: { userId } },
+      },
+      select: { id: true },
+    });
+    if (unread.length === 0) return 0;
+
+    const result = await this.prisma.notificationRead.createMany({
+      data: unread.map((n) => ({ notificationId: n.id, userId })),
+      skipDuplicates: true,
+    });
+    return result.count;
+  }
+
+  async deleteOneForCustomer(userId: string, notificationId: string): Promise<number> {
+    const result = await this.prisma.notification.deleteMany({
+      where: {
+        id: notificationId,
+        audience: 'user',
+        userId,
+      },
+    });
+    return result.count;
+  }
+
+  async deleteAllForCustomer(
+    userId: string,
+    category: 'all' | 'orders' | 'news'
+  ): Promise<number> {
+    const result = await this.prisma.notification.deleteMany({
+      where: this.buildCustomerWhere(userId, category),
     });
     return result.count;
   }
