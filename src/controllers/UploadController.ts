@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import { BaseController } from './BaseController';
 import type { UploadService } from '../services/uploadService';
-import type { PresignUploadInput } from '../validators/upload.schema';
+import type { AllowedImageWidth, PresignUploadInput } from '../validators/upload.schema';
 import { AppError } from '../utils/AppError';
 
 export class UploadController extends BaseController {
@@ -27,11 +27,25 @@ export class UploadController extends BaseController {
     try {
       const folder = (res.locals.validated?.params?.folder ?? req.params.folder) as string;
       const filename = (res.locals.validated?.params?.filename ?? req.params.filename) as string;
-      const file = await this.uploadService.getPublicImage(folder, filename);
-      res.setHeader('Content-Type', file.contentType);
+      const width = res.locals.validated?.query?.w as AllowedImageWidth | undefined;
+      const accept = typeof req.headers.accept === 'string' ? req.headers.accept : undefined;
+
+      const file = await this.uploadService.getPublicImage(folder, filename, { width, accept });
+      res.setHeader('ETag', file.etag);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      if (width !== undefined) {
+        res.setHeader('Vary', 'Accept');
+      }
+
+      const ifNoneMatch = req.headers['if-none-match'];
+      if (ifNoneMatch === file.etag || ifNoneMatch === '*') {
+        res.status(304).end();
+        return;
+      }
+
+      res.setHeader('Content-Type', file.contentType);
       res.setHeader('Content-Length', String(file.body.length));
       res.status(200).end(file.body);
     } catch (err) {

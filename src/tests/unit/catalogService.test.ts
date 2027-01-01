@@ -149,7 +149,8 @@ describe('CatalogService & money helpers', () => {
     expect(created.sku).toMatch(/^VSU-GREE-SHIR-22-[0-9A-F]{4}$/);
     expect(created.price).toBe(449);
     expect(created.stock).toBe(52);
-    expect(created.sizes[0].size).toBe('22'); // always string
+    expect(created.sizes[0]).toMatchObject({ size: '22', stock: 34, price: 449, mrp: 520 }); // string size + per-variant prices
+    expect(created.sizes[1]).toMatchObject({ size: '24', stock: 18, price: 479, mrp: 550 });
     expect(h.products[0].variants[0].price).toBe(44900); // paise in DB
     expect(h.assetAttacher.markAttached).toHaveBeenCalledWith('https://cdn.test/products/shirt.jpg');
     expect(h.cacheRevalidator.revalidate).toHaveBeenCalled();

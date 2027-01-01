@@ -47,3 +47,34 @@ export const uploadFileParamsSchema = z.object({
 });
 
 export type UploadFileParams = z.infer<typeof uploadFileParamsSchema>;
+
+export const ALLOWED_IMAGE_WIDTHS = [160, 320, 640, 1080] as const;
+export type AllowedImageWidth = (typeof ALLOWED_IMAGE_WIDTHS)[number];
+
+export const uploadFileQuerySchema = z.object({
+  w: z
+    .string()
+    .trim()
+    .optional()
+    .transform((val, ctx) => {
+      if (val === undefined || val === '') return undefined;
+      if (!/^\d+$/.test(val)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Width must be one of ${ALLOWED_IMAGE_WIDTHS.join(', ')}`,
+        });
+        return z.NEVER;
+      }
+      const num = Number(val);
+      if (!(ALLOWED_IMAGE_WIDTHS as readonly number[]).includes(num)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Width must be one of ${ALLOWED_IMAGE_WIDTHS.join(', ')}`,
+        });
+        return z.NEVER;
+      }
+      return num as AllowedImageWidth;
+    }),
+});
+
+export type UploadFileQuery = z.infer<typeof uploadFileQuerySchema>;

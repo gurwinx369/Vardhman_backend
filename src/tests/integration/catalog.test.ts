@@ -165,7 +165,7 @@ describe('Module 5 Catalog HTTP integration', () => {
         variants: [{ size: '22', color: 'White', price: 449, mrp: 520, stock: 34 }],
       });
     expect(createRes.status).toBe(201);
-    expect(createRes.body.sizes[0]).toMatchObject({ size: '22', stock: 34 });
+    expect(createRes.body.sizes[0]).toMatchObject({ size: '22', stock: 34, price: 449, mrp: 520 });
     expect(createRes.body.sizes[0].variantId).toBeTruthy();
 
     const rec = await request(app).get('/api/v1/products/recommended?limit=4');

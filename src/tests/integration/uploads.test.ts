@@ -91,13 +91,14 @@ function makeUploadsApp() {
   });
 
   const fakeObjects = new Map<string, { body: Buffer; contentType: string }>();
+  const getObjectSpy = vi.fn(async (key: string) => fakeObjects.get(key) ?? null);
   const uploadService = new UploadService(uploadStore, {
     createPresignedUpload: vi.fn(async (req) => ({
       uploadUrl: `https://r2.test/put/${req.objectKey}`,
       fileUrl: `https://cdn.test/${req.objectKey}`,
     })),
     deleteObject: vi.fn(async () => undefined),
-    getObject: vi.fn(async (key) => fakeObjects.get(key) ?? null),
+    getObject: getObjectSpy,
   });
   const uploadController = new UploadController(uploadService);
   const healthController = new HealthController(
@@ -109,7 +110,7 @@ function makeUploadsApp() {
   const tokenFor = (role: 'customer' | 'staff' | 'admin') =>
     signAccessToken(users[role].id, role, secret, 900);
 
-  return { app, assets, fakeObjects, tokenFor };
+  return { app, assets, fakeObjects, getObjectSpy, tokenFor };
 }
 
 describe('Module 3 Uploads HTTP integration', () => {
@@ -170,26 +171,67 @@ describe('Module 3 Uploads HTTP integration', () => {
     }
   });
 
-  it('serves private bucket images safely via /uploads/files/:folder/:filename and rejects invalid keys', async () => {
-    const { app, fakeObjects } = makeUploadsApp();
+  it('serves private bucket images safely with ETag/304, bounded cache, WebP resize, and rejects invalid widths/keys', async () => {
+    const { app, fakeObjects, getObjectSpy } = makeUploadsApp();
     const id = randomUUID();
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
     fakeObjects.set(`products/${id}.png`, { body: pngBytes, contentType: 'image/png' });
 
+    const binaryParse = (res: NodeJS.ReadableStream, cb: (err: Error | null, data: Buffer) => void) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => cb(null, Buffer.concat(chunks)));
+    };
+
     const ok = await request(app)
       .get(`/api/v1/uploads/files/products/${id}.png`)
       .buffer(true)
-      .parse((res, cb) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => cb(null, Buffer.concat(chunks)));
-      });
+      .parse(binaryParse);
     expect(ok.status).toBe(200);
     expect(ok.headers['content-type']).toBe('image/png');
+    expect(ok.headers['etag']).toBeTruthy();
     expect(ok.headers['x-content-type-options']).toBe('nosniff');
     expect(ok.headers['cross-origin-resource-policy']).toBe('cross-origin');
     expect(ok.headers['cache-control']).toBe('public, max-age=31536000, immutable');
     expect(Buffer.compare(ok.body as Buffer, pngBytes)).toBe(0);
+
+    // Second request hits LRU cache (no second storage fetch)
+    const cached = await request(app)
+      .get(`/api/v1/uploads/files/products/${id}.png`)
+      .buffer(true)
+      .parse(binaryParse);
+    expect(cached.status).toBe(200);
+    expect(getObjectSpy).toHaveBeenCalledTimes(1);
+
+    // Conditional request returns 304 Not Modified
+    const notMod = await request(app)
+      .get(`/api/v1/uploads/files/products/${id}.png`)
+      .set('If-None-Match', ok.headers['etag']);
+    expect(notMod.status).toBe(304);
+
+    // Real sharp resize to WebP for allowlisted ?w=160
+    const sharp = (await import('sharp')).default;
+    const realJpg = await sharp({
+      create: { width: 800, height: 800, channels: 3, background: { r: 179, g: 0, b: 0 } },
+    })
+      .jpeg()
+      .toBuffer();
+    const jpgId = randomUUID();
+    fakeObjects.set(`products/${jpgId}.jpg`, { body: realJpg, contentType: 'image/jpeg' });
+    const thumbRes = await request(app)
+      .get(`/api/v1/uploads/files/products/${jpgId}.jpg?w=160`)
+      .set('Accept', 'image/webp,*/*')
+      .buffer(true)
+      .parse(binaryParse);
+    expect(thumbRes.status).toBe(200);
+    expect(thumbRes.headers['content-type']).toBe('image/webp');
+    expect(thumbRes.headers['vary']).toBe('Accept');
+    const meta = await sharp(thumbRes.body as Buffer).metadata();
+    expect(meta.width).toBe(160);
+
+    // Non-allowlisted resize width -> 400 (DoS protection)
+    expect((await request(app).get(`/api/v1/uploads/files/products/${jpgId}.jpg?w=9999`)).status).toBe(400);
+    expect((await request(app).get(`/api/v1/uploads/files/products/${jpgId}.jpg?w=abc`)).status).toBe(400);
 
     // Invalid keys/extensions/folders -> 400
     expect((await request(app).get(`/api/v1/uploads/files/products/${id}.svg`)).status).toBe(400);

@@ -3,7 +3,11 @@ import type { UploadController } from '../controllers/UploadController';
 import { requireRole } from '../middleware/roleMiddleware';
 import { validateMiddleware } from '../middleware/validateMiddleware';
 import { createUploadRateLimiter } from '../middleware/rateLimitMiddleware';
-import { presignUploadSchema, uploadFileParamsSchema } from '../validators/upload.schema';
+import {
+  presignUploadSchema,
+  uploadFileParamsSchema,
+  uploadFileQuerySchema,
+} from '../validators/upload.schema';
 import { asyncErrorWrapper } from '../utils/asyncErrorWrapper';
 
 export interface UploadRouteOptions {
@@ -33,7 +37,7 @@ export function createPublicUploadRoutes(uploadController: UploadController): Ro
   const router = Router();
   router.get(
     '/files/:folder/:filename',
-    validateMiddleware({ params: uploadFileParamsSchema }),
+    validateMiddleware({ params: uploadFileParamsSchema, query: uploadFileQuerySchema }),
     asyncErrorWrapper((req, res, next) => uploadController.getFile(req, res, next))
   );
   return router;

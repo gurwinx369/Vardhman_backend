@@ -63,6 +63,8 @@ export interface AdminProductDto {
     size: string;
     color: string;
     stock: number;
+    price: number;
+    mrp: number;
   }>;
 }
 
@@ -162,6 +164,8 @@ export function toAdminProductDto(product: ProductWithRelations): AdminProductDt
       size: v.size,
       color: v.color,
       stock: v.stock,
+      price: paiseToRupees(v.price),
+      mrp: paiseToRupees(v.mrp),
     })),
   };
 }
